@@ -1,25 +1,224 @@
-use axum::extract::State;
-use axum::http::StatusCode;
+use std::collections::VecDeque;
+use std::convert::Infallible;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::extract::{Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use futures::stream::{self, Stream};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use tokio::sync::broadcast;
 
+use crate::adapters::events::BroadcastEventBus;
 use crate::domain::question::{AnswerBy, AskInput, TicketSummary};
-use crate::domain::{DomainError, TaskStatus, UpsertProjectInput};
+use crate::domain::{
+    DomainError, EventEnvelope, EventScope, ReplayResult, TaskStatus, UpsertProjectInput,
+};
+use crate::ports::EventBus;
 use crate::services::ServiceRegistry;
+
+#[derive(Clone)]
+struct HttpState {
+    services: ServiceRegistry,
+    bus: Option<Arc<BroadcastEventBus>>,
+    bearer_token: Option<String>,
+}
 
 /// Build a headless v2 HTTP router (`/health`, `/rpc`) backed by `ServiceRegistry`.
 pub fn router(services: ServiceRegistry) -> Router {
+    let state = HttpState {
+        services,
+        bus: None,
+        bearer_token: None,
+    };
     Router::new()
         .route("/health", get(health))
         .route("/rpc", post(rpc))
-        .with_state(services)
+        .with_state(state)
 }
 
-async fn health() -> Json<Value> {
-    Json(json!({ "ok": true, "version": "v2" }))
+/// Build a headless v2 HTTP router (`/health`, `/rpc`, `/events` scoped SSE) backed by
+/// `ServiceRegistry` and a `BroadcastEventBus`.
+pub fn router_with_events(services: ServiceRegistry, bus: Arc<BroadcastEventBus>) -> Router {
+    let state = HttpState {
+        services,
+        bus: Some(bus),
+        bearer_token: None,
+    };
+    Router::new()
+        .route("/health", get(health))
+        .route("/rpc", post(rpc))
+        .route("/events", get(events_sse))
+        .with_state(state)
+}
+
+/// Build a headless v2 HTTP router requiring `Authorization: Bearer <token>` on `/rpc` and
+/// `/events` (while `/health` remains public), used when mounted on the local daemon.
+pub fn router_with_auth(
+    services: ServiceRegistry,
+    bus: Arc<BroadcastEventBus>,
+    bearer_token: String,
+) -> Router {
+    let state = HttpState {
+        services,
+        bus: Some(bus),
+        bearer_token: Some(bearer_token),
+    };
+    Router::new()
+        .route("/health", get(health))
+        .route("/rpc", post(rpc))
+        .route("/events", get(events_sse))
+        .with_state(state)
+}
+
+fn check_auth(headers: &HeaderMap, expected: Option<&str>) -> Result<(), StatusCode> {
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    let auth = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    let token = auth
+        .strip_prefix("Bearer ")
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    if token != expected {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    Ok(())
+}
+
+async fn health(State(state): State<HttpState>) -> Json<Value> {
+    Json(json!({
+        "ok": true,
+        "version": "v2",
+        "latest_seq": state.services.events.latest_seq(),
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct EventsQuery {
+    #[serde(default)]
+    project: Option<String>,
+    #[serde(default)]
+    session: Option<String>,
+    #[serde(default)]
+    task: Option<String>,
+    #[serde(default)]
+    after_seq: Option<u64>,
+}
+
+struct SseStreamState {
+    scope: EventScope,
+    replay: VecDeque<EventEnvelope>,
+    pending_resync: Option<Value>,
+    last_sent_seq: u64,
+    rx: broadcast::Receiver<EventEnvelope>,
+}
+
+fn envelope_to_sse_event(envelope: &EventEnvelope) -> Event {
+    let payload = serde_json::to_string(envelope).unwrap_or_else(|_| "{}".to_string());
+    Event::default()
+        .id(envelope.seq.to_string())
+        .event(envelope.event_name())
+        .data(payload)
+}
+
+async fn events_sse(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Query(query): Query<EventsQuery>,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, StatusCode> {
+    check_auth(&headers, state.bearer_token.as_deref())?;
+    let bus = state.bus.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+
+    let scope = EventScope {
+        project_id: query.project.filter(|s| !s.trim().is_empty()),
+        session_id: query.session.filter(|s| !s.trim().is_empty()),
+        task_id: query.task.filter(|s| !s.trim().is_empty()),
+    };
+
+    let header_cursor = headers
+        .get("last-event-id")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok());
+    let cursor = header_cursor.or(query.after_seq);
+
+    // Subscribe BEFORE reading replay so no event between replay and live stream is lost.
+    let rx = bus.subscribe();
+
+    let (replay, pending_resync, last_sent_seq) = match cursor {
+        Some(after_seq) => match bus.replay_since(after_seq, &scope) {
+            ReplayResult::Events(events) => (VecDeque::from(events), None, after_seq),
+            ReplayResult::ResyncRequired {
+                oldest_available_seq,
+                latest_seq,
+            } => (
+                VecDeque::new(),
+                Some(json!({
+                    "reason": "cursor_expired",
+                    "oldest_available_seq": oldest_available_seq,
+                    "latest_seq": latest_seq,
+                })),
+                latest_seq,
+            ),
+        },
+        None => (VecDeque::new(), None, bus.latest_seq()),
+    };
+
+    let initial = SseStreamState {
+        scope,
+        replay,
+        pending_resync,
+        last_sent_seq,
+        rx,
+    };
+
+    let stream = stream::unfold(initial, |mut st| async move {
+        if let Some(resync_payload) = st.pending_resync.take() {
+            let ev = Event::default()
+                .event("resync_required")
+                .data(resync_payload.to_string());
+            return Some((Ok(ev), st));
+        }
+
+        if let Some(env) = st.replay.pop_front() {
+            st.last_sent_seq = st.last_sent_seq.max(env.seq);
+            let ev = envelope_to_sse_event(&env);
+            return Some((Ok(ev), st));
+        }
+
+        loop {
+            match st.rx.recv().await {
+                Ok(env) => {
+                    if env.seq <= st.last_sent_seq || !st.scope.matches(&env) {
+                        continue;
+                    }
+                    st.last_sent_seq = env.seq;
+                    let ev = envelope_to_sse_event(&env);
+                    return Some((Ok(ev), st));
+                }
+                Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                    let ev = Event::default().event("resync_required").data(
+                        json!({
+                            "reason": "lagged",
+                            "skipped": skipped,
+                        })
+                        .to_string(),
+                    );
+                    return Some((Ok(ev), st));
+                }
+                Err(broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    });
+
+    Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))))
 }
 
 #[derive(Debug, Deserialize)]
@@ -67,8 +266,15 @@ fn ok_json<T: Serialize>(data: T) -> Response {
     (StatusCode::OK, Json(json!({ "ok": true, "data": data }))).into_response()
 }
 
-async fn rpc(State(services): State<ServiceRegistry>, Json(req): Json<RpcRequest>) -> Response {
-    match dispatch(&services, &req.method, req.params) {
+async fn rpc(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Json(req): Json<RpcRequest>,
+) -> Response {
+    if let Err(status) = check_auth(&headers, state.bearer_token.as_deref()) {
+        return status.into_response();
+    }
+    match dispatch(&state.services, &req.method, req.params) {
         Ok(val) => ok_json(val),
         Err(err) => domain_error_response(err),
     }
@@ -92,8 +298,12 @@ fn dispatch(services: &ServiceRegistry, method: &str, params: Value) -> Result<V
             to_json(project)
         }
         "project.list" => {
+            let last_seq = services.events.latest_seq();
             let projects = services.projects.list()?;
-            to_json(projects)
+            Ok(json!({
+                "last_seq": last_seq,
+                "projects": projects,
+            }))
         }
 
         // --- Sessions ---
@@ -160,6 +370,29 @@ fn dispatch(services: &ServiceRegistry, method: &str, params: Value) -> Result<V
             let sessions = services.sessions.list_by_project(&p.project_id)?;
             to_json(sessions)
         }
+        "session.snapshot" => {
+            #[derive(Deserialize)]
+            struct P {
+                session_id: String,
+            }
+            let p: P = parse_params(params)?;
+            // Capture cursor BEFORE reading state so concurrent mutations replay cleanly.
+            let last_seq = services.events.latest_seq();
+            let session = services.sessions.get(&p.session_id)?;
+            let project = services.projects.get(&session.project_id)?;
+            let tasks = services.tasks.list_by_project(&session.project_id)?;
+            let active_task = session
+                .active_task_id
+                .as_deref()
+                .and_then(|tid| tasks.iter().find(|t| t.id == tid).cloned());
+            Ok(json!({
+                "last_seq": last_seq,
+                "project": project,
+                "session": session,
+                "active_task": active_task,
+                "tasks": tasks,
+            }))
+        }
 
         // --- Tasks ---
         "task.create" => {
@@ -181,6 +414,19 @@ fn dispatch(services: &ServiceRegistry, method: &str, params: Value) -> Result<V
             let p: P = parse_params(params)?;
             let task = services.tasks.get(&p.task_id)?;
             to_json(task)
+        }
+        "task.snapshot" => {
+            #[derive(Deserialize)]
+            struct P {
+                task_id: String,
+            }
+            let p: P = parse_params(params)?;
+            let last_seq = services.events.latest_seq();
+            let task = services.tasks.get(&p.task_id)?;
+            Ok(json!({
+                "last_seq": last_seq,
+                "task": task,
+            }))
         }
         "task.list" => {
             #[derive(Deserialize)]

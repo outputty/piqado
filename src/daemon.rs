@@ -469,12 +469,28 @@ fn build_router(state: DaemonState) -> Router {
         Default::default(),
     );
 
-    Router::new()
+    let mut router = Router::new()
         .route("/health", get(handle_health))
         .route("/events", get(handle_events))
         .route("/rpc", post(handle_rpc))
         .nest_service("/mcp", mcp_service)
-        .with_state(state)
+        .with_state(state.clone());
+
+    match crate::adapters::storage::SqliteStore::open(state.store.db_path()) {
+        Ok(v2_store) => {
+            let v2_bus = Arc::new(crate::adapters::events::BroadcastEventBus::default());
+            let v2_services =
+                crate::services::ServiceRegistry::new(Arc::new(v2_store), v2_bus.clone());
+            let v2_router =
+                crate::adapters::http::router_with_auth(v2_services, v2_bus, state.token.clone());
+            router = router.nest("/v2", v2_router);
+        }
+        Err(err) => {
+            eprintln!("piqado: failed to open v2 SqliteStore: {err}");
+        }
+    }
+
+    router
 }
 
 fn check_bearer(headers: &HeaderMap, expected: &str) -> Result<(), StatusCode> {

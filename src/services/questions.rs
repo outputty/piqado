@@ -64,6 +64,8 @@ impl QuestionService {
                 project_id: saved.project_id.clone(),
                 task_id: saved.id.clone(),
                 code: updated.code.clone(),
+                answer: updated.answer.clone().unwrap_or_default(),
+                status: updated.status,
             },
         );
         Ok(updated)
