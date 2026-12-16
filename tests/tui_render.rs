@@ -100,7 +100,13 @@ fn renders_sidebar_question_section_summary_and_narrow_autocollapse() {
     let mut app = App::new(sample_records());
     app.active_page = ActivePage::Question("Q1".into());
     // Select option A so B shows (excluded by A)
-    let q1 = app.current_board().unwrap().to_board().get("Q1").unwrap().clone();
+    let q1 = app
+        .current_board()
+        .unwrap()
+        .to_board()
+        .get("Q1")
+        .unwrap()
+        .clone();
     app.toggle_option(&q1, 0);
 
     // Wide render (120x35): sidebar visible with workspaces, ★ Summary, § Export, Q1, Q1a, Hide answered

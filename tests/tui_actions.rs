@@ -34,7 +34,10 @@ async fn keyboard_and_mouse_actions_update_daemon_and_preserve_drafts_on_sse() {
         .unwrap();
 
     let boards: Vec<BoardRecord> = serde_json::from_value(
-        client.rpc("board.list", serde_json::json!({})).await.unwrap(),
+        client
+            .rpc("board.list", serde_json::json!({}))
+            .await
+            .unwrap(),
     )
     .unwrap();
 
@@ -79,7 +82,10 @@ async fn keyboard_and_mouse_actions_update_daemon_and_preserve_drafts_on_sse() {
 
     // Refresh boards (simulating SSE update) and verify Summary draft is still preserved
     let boards_after: Vec<BoardRecord> = serde_json::from_value(
-        client.rpc("board.list", serde_json::json!({})).await.unwrap(),
+        client
+            .rpc("board.list", serde_json::json!({}))
+            .await
+            .unwrap(),
     )
     .unwrap();
     app.apply_boards(boards_after);
@@ -98,7 +104,10 @@ async fn keyboard_and_mouse_actions_update_daemon_and_preserve_drafts_on_sse() {
     execute_action(&client, undo_act).await.unwrap();
 
     let boards_undone: Vec<BoardRecord> = serde_json::from_value(
-        client.rpc("board.list", serde_json::json!({})).await.unwrap(),
+        client
+            .rpc("board.list", serde_json::json!({}))
+            .await
+            .unwrap(),
     )
     .unwrap();
     assert_eq!(boards_undone[0].questions[0].answer, None);
@@ -110,7 +119,10 @@ async fn keyboard_and_mouse_actions_update_daemon_and_preserve_drafts_on_sse() {
     execute_action(&client, arch_act).await.unwrap();
 
     let boards_arch: Vec<BoardRecord> = serde_json::from_value(
-        client.rpc("board.list", serde_json::json!({})).await.unwrap(),
+        client
+            .rpc("board.list", serde_json::json!({}))
+            .await
+            .unwrap(),
     )
     .unwrap();
     assert!(boards_arch[0].questions.is_empty());

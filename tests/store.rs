@@ -49,7 +49,10 @@ fn canonicalizes_symlinked_workspace_and_writes_zero_files_inside_workspace() {
 
     // Zero files created inside workspace
     let entries: Vec<_> = fs::read_dir(&workspace).unwrap().collect();
-    assert!(entries.is_empty(), "workspace directory must remain untouched");
+    assert!(
+        entries.is_empty(),
+        "workspace directory must remain untouched"
+    );
 }
 
 #[test]

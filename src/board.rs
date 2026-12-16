@@ -129,7 +129,11 @@ pub struct ThreadMessage {
     pub at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none", rename = "summaryShape")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "summaryShape"
+    )]
     pub summary_shape: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub choices: Option<Vec<String>>,
@@ -187,14 +191,16 @@ impl<'de> Deserialize<'de> for WaitsFor {
                 let codes = arr
                     .into_iter()
                     .map(|v| {
-                        v.as_str()
-                            .map(ToOwned::to_owned)
-                            .ok_or_else(|| serde::de::Error::custom("expected string in waitsFor array"))
+                        v.as_str().map(ToOwned::to_owned).ok_or_else(|| {
+                            serde::de::Error::custom("expected string in waitsFor array")
+                        })
                     })
                     .collect::<Result<Vec<_>, _>>()?;
                 Ok(WaitsFor::Codes(codes))
             }
-            _ => Err(serde::de::Error::custom("waitsFor must be \"all\" or an array of codes")),
+            _ => Err(serde::de::Error::custom(
+                "waitsFor must be \"all\" or an array of codes",
+            )),
         }
     }
 }
@@ -383,7 +389,10 @@ impl QuestionBoard {
             from: MessageFrom::Session,
             text: format!(
                 "rewrote the summary{}",
-                after.as_deref().map(|a| format!(" after {a}")).unwrap_or_default()
+                after
+                    .as_deref()
+                    .map(|a| format!(" after {a}"))
+                    .unwrap_or_default()
             ),
             at: Some(now),
             summary: None,
@@ -572,9 +581,16 @@ impl QuestionBoard {
         Ok(())
     }
 
-    pub fn revise_preamble(&mut self, name: &str, preamble: impl Into<String>) -> Result<(), BoardError> {
+    pub fn revise_preamble(
+        &mut self,
+        name: &str,
+        preamble: impl Into<String>,
+    ) -> Result<(), BoardError> {
         self.section_of_mut(name)?.preamble = Some(preamble.into());
-        self.add_section_message(name, ThreadMessage::new(MessageFrom::Agent, "revised: the preamble"))
+        self.add_section_message(
+            name,
+            ThreadMessage::new(MessageFrom::Agent, "revised: the preamble"),
+        )
     }
 
     pub fn section_rounds(&self, name: &str) -> Result<Vec<Round>, BoardError> {
@@ -714,7 +730,11 @@ impl QuestionBoard {
             .collect())
     }
 
-    pub fn add_message(&mut self, code: &str, mut message: ThreadMessage) -> Result<(), BoardError> {
+    pub fn add_message(
+        &mut self,
+        code: &str,
+        mut message: ThreadMessage,
+    ) -> Result<(), BoardError> {
         if message.at.is_none() {
             message.at = Some(Utc::now().to_rfc3339());
         }
@@ -729,7 +749,10 @@ impl QuestionBoard {
         picks: Vec<String>,
     ) -> Result<(), BoardError> {
         let q = self.get_mut(code)?;
-        let offer = q.thread.get_mut(index).ok_or(BoardError::NoChoicesOffered)?;
+        let offer = q
+            .thread
+            .get_mut(index)
+            .ok_or(BoardError::NoChoicesOffered)?;
         let choices = offer.choices.as_ref().ok_or(BoardError::NoChoicesOffered)?;
         if let Some(ref already) = offer.picked {
             return Err(BoardError::AlreadyPicked {
@@ -1002,7 +1025,10 @@ impl QuestionBoard {
             )
         };
 
-        let next_options = revision.options.clone().unwrap_or_else(|| existing_options.clone());
+        let next_options = revision
+            .options
+            .clone()
+            .unwrap_or_else(|| existing_options.clone());
         let next_exclusive = revision.exclusive.clone().unwrap_or(existing_exclusive);
         require_letters(&next_options, &next_exclusive)?;
 
@@ -1101,7 +1127,10 @@ impl QuestionBoard {
         };
         self.add_message(
             code,
-            ThreadMessage::new(MessageFrom::Agent, format!("revised: the {changed_str}{kept_note}")),
+            ThreadMessage::new(
+                MessageFrom::Agent,
+                format!("revised: the {changed_str}{kept_note}"),
+            ),
         )?;
         Ok(())
     }
@@ -1177,7 +1206,13 @@ impl QuestionBoard {
         }
         Ok(picks
             .iter()
-            .map(|&pick| format!("{}. {}", char::from(b'A' + (pick as u8)), q.options[pick].label))
+            .map(|&pick| {
+                format!(
+                    "{}. {}",
+                    char::from(b'A' + (pick as u8)),
+                    q.options[pick].label
+                )
+            })
             .collect::<Vec<_>>()
             .join("; "))
     }
@@ -1259,9 +1294,7 @@ impl QuestionBoard {
     pub fn open_in_section(&self, section: &str) -> Vec<String> {
         self.questions
             .iter()
-            .filter(|q| {
-                q.section.as_deref() == Some(section) && q.status == QuestionStatus::Open
-            })
+            .filter(|q| q.section.as_deref() == Some(section) && q.status == QuestionStatus::Open)
             .map(|q| q.code.clone())
             .collect()
     }
@@ -1389,7 +1422,9 @@ fn answer_message(answer: &str, notes: Option<&str>, by: AnswerBy) -> ThreadMess
         _ => answer.to_string(),
     };
     match by {
-        AnswerBy::Agent => ThreadMessage::new(MessageFrom::Agent, format!("answered for you: {text}")),
+        AnswerBy::Agent => {
+            ThreadMessage::new(MessageFrom::Agent, format!("answered for you: {text}"))
+        }
         AnswerBy::Session => ThreadMessage::new(MessageFrom::Session, format!("relayed: {text}")),
         AnswerBy::User => ThreadMessage::new(MessageFrom::User, format!("answer: {text}")),
     }

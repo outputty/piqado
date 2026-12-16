@@ -163,10 +163,9 @@ pub fn render_question_page(
                 let folded = app.folded_rounds.contains(&r_key);
                 let header_y = body_y + lines.len() as u16;
                 if header_y < chunks[1].y + chunks[1].height {
-                    app.layout.round_headers.push((
-                        Rect::new(chunks[1].x, header_y, chunks[1].width, 1),
-                        r_key,
-                    ));
+                    app.layout
+                        .round_headers
+                        .push((Rect::new(chunks[1].x, header_y, chunks[1].width, 1), r_key));
                 }
                 let fold_icon = if folded { "▸" } else { "▾" };
                 let summary_txt = round
@@ -202,10 +201,8 @@ pub fn render_question_page(
                                     ));
                                 }
                                 cx = cx.saturating_add(pw + 1);
-                                let picked = msg
-                                    .picked
-                                    .as_ref()
-                                    .is_some_and(|p| p.contains(choice));
+                                let picked =
+                                    msg.picked.as_ref().is_some_and(|p| p.contains(choice));
                                 spans.push(Span::styled(
                                     pill,
                                     if picked {

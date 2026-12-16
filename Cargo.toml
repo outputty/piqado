@@ -3,6 +3,9 @@ name = "piqado"
 version = "0.1.0"
 edition = "2021"
 description = "Cross-platform local daemon, MCP server, and TUI for agent-to-user Q&A boards"
+license = "MIT"
+repository = "https://github.com/outputty/piqado"
+homepage = "https://github.com/outputty/piqado#readme"
 
 [dependencies]
 axum = "0.8"

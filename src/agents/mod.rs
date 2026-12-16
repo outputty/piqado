@@ -65,9 +65,7 @@ pub fn newest_of_family(
         }
     }
 
-    members
-        .pop()
-        .or_else(|| session.map(ToOwned::to_owned))
+    members.pop().or_else(|| session.map(ToOwned::to_owned))
 }
 
 /// Picks the Neon model for question/section agents.

@@ -7,7 +7,11 @@ use piqado::mcp::stdio::run_stdio_mcp;
 use piqado::tui::run_tui;
 
 #[derive(Parser)]
-#[command(name = "piqado", version, about = "Local Q&A board daemon, MCP server, and TUI")]
+#[command(
+    name = "piqado",
+    version,
+    about = "Local Q&A board daemon, MCP server, and TUI"
+)]
 struct Cli {
     #[arg(long, env = "PIQADO_PORT")]
     port: Option<u16>,
@@ -55,28 +59,26 @@ async fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        Some(Commands::Status { port, data_dir }) => {
-            match connect_running(data_dir, port).await {
-                Ok(Some(client)) => match client.health().await {
-                    Ok(health) => {
-                        println!("{}", format_status(&health));
-                        ExitCode::SUCCESS
-                    }
-                    Err(err) => {
-                        eprintln!("piqado daemon error: {err}");
-                        ExitCode::FAILURE
-                    }
-                },
-                Ok(None) => {
-                    println!("piqado daemon is not running");
-                    ExitCode::FAILURE
+        Some(Commands::Status { port, data_dir }) => match connect_running(data_dir, port).await {
+            Ok(Some(client)) => match client.health().await {
+                Ok(health) => {
+                    println!("{}", format_status(&health));
+                    ExitCode::SUCCESS
                 }
                 Err(err) => {
-                    eprintln!("piqado status error: {err}");
+                    eprintln!("piqado daemon error: {err}");
                     ExitCode::FAILURE
                 }
+            },
+            Ok(None) => {
+                println!("piqado daemon is not running");
+                ExitCode::FAILURE
             }
-        }
+            Err(err) => {
+                eprintln!("piqado status error: {err}");
+                ExitCode::FAILURE
+            }
+        },
         Some(Commands::Mcp {
             workspace,
             port,

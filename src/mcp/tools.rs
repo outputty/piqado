@@ -183,7 +183,9 @@ pub struct ListQuestionsParams {
 
 #[tool_router(vis = "pub(crate)")]
 impl PiqadoMcpServer {
-    #[tool(description = "Ask the user a question on the workspace board. Returns the question code immediately when blocking is false, or waits for the final answer when blocking is true.")]
+    #[tool(
+        description = "Ask the user a question on the workspace board. Returns the question code immediately when blocking is false, or waits for the final answer when blocking is true."
+    )]
     pub async fn ask(
         &self,
         Parameters(params): Parameters<AskParams>,
@@ -224,10 +226,7 @@ impl PiqadoMcpServer {
             )
             .await?;
 
-        let code = created["code"]
-            .as_str()
-            .unwrap_or("Q1")
-            .to_string();
+        let code = created["code"].as_str().unwrap_or("Q1").to_string();
 
         if !blocking {
             return Ok(CallToolResult::success(vec![rmcp::model::ContentBlock::text(
@@ -252,12 +251,16 @@ impl PiqadoMcpServer {
             .collect::<Vec<_>>()
             .join("\n");
 
-        Ok(CallToolResult::success(vec![rmcp::model::ContentBlock::text(
-            format!("Final answer to {code}: {primary}\n{summary}"),
-        )]))
+        Ok(CallToolResult::success(vec![
+            rmcp::model::ContentBlock::text(format!(
+                "Final answer to {code}: {primary}\n{summary}"
+            )),
+        ]))
     }
 
-    #[tool(description = "Reopen an answered question (and any dependents waiting on it) when an answer conflicts with a fact, principle, or code.")]
+    #[tool(
+        description = "Reopen an answered question (and any dependents waiting on it) when an answer conflicts with a fact, principle, or code."
+    )]
     pub async fn reopen_question(
         &self,
         Parameters(params): Parameters<ReopenQuestionParams>,
@@ -277,12 +280,14 @@ impl PiqadoMcpServer {
                 }),
             )
             .await?;
-        Ok(CallToolResult::success(vec![rmcp::model::ContentBlock::text(
-            serde_json::to_string_pretty(&res).unwrap_or_default(),
-        )]))
+        Ok(CallToolResult::success(vec![
+            rmcp::model::ContentBlock::text(serde_json::to_string_pretty(&res).unwrap_or_default()),
+        ]))
     }
 
-    #[tool(description = "Record an answer to a question on behalf of the user (e.g., when answered in chat).")]
+    #[tool(
+        description = "Record an answer to a question on behalf of the user (e.g., when answered in chat)."
+    )]
     pub async fn answer_question(
         &self,
         Parameters(params): Parameters<AnswerQuestionParams>,
@@ -304,12 +309,14 @@ impl PiqadoMcpServer {
                 }),
             )
             .await?;
-        Ok(CallToolResult::success(vec![rmcp::model::ContentBlock::text(
-            serde_json::to_string_pretty(&res).unwrap_or_default(),
-        )]))
+        Ok(CallToolResult::success(vec![
+            rmcp::model::ContentBlock::text(serde_json::to_string_pretty(&res).unwrap_or_default()),
+        ]))
     }
 
-    #[tool(description = "Drop an open question that is no longer needed so it does not hold back its tree.")]
+    #[tool(
+        description = "Drop an open question that is no longer needed so it does not hold back its tree."
+    )]
     pub async fn drop_question(
         &self,
         Parameters(params): Parameters<DropQuestionParams>,
@@ -329,12 +336,14 @@ impl PiqadoMcpServer {
                 }),
             )
             .await?;
-        Ok(CallToolResult::success(vec![rmcp::model::ContentBlock::text(
-            serde_json::to_string_pretty(&res).unwrap_or_default(),
-        )]))
+        Ok(CallToolResult::success(vec![
+            rmcp::model::ContentBlock::text(serde_json::to_string_pretty(&res).unwrap_or_default()),
+        ]))
     }
 
-    #[tool(description = "Revise a question's wording, description, example, options, multiple, or exclusive groups.")]
+    #[tool(
+        description = "Revise a question's wording, description, example, options, multiple, or exclusive groups."
+    )]
     pub async fn revise_question(
         &self,
         Parameters(params): Parameters<ReviseQuestionParams>,
@@ -364,9 +373,9 @@ impl PiqadoMcpServer {
                 }),
             )
             .await?;
-        Ok(CallToolResult::success(vec![rmcp::model::ContentBlock::text(
-            serde_json::to_string_pretty(&res).unwrap_or_default(),
-        )]))
+        Ok(CallToolResult::success(vec![
+            rmcp::model::ContentBlock::text(serde_json::to_string_pretty(&res).unwrap_or_default()),
+        ]))
     }
 
     #[tool(description = "Revise a section's preamble.")]
@@ -389,12 +398,14 @@ impl PiqadoMcpServer {
                 }),
             )
             .await?;
-        Ok(CallToolResult::success(vec![rmcp::model::ContentBlock::text(
-            serde_json::to_string_pretty(&res).unwrap_or_default(),
-        )]))
+        Ok(CallToolResult::success(vec![
+            rmcp::model::ContentBlock::text(serde_json::to_string_pretty(&res).unwrap_or_default()),
+        ]))
     }
 
-    #[tool(description = "Write or update the executive summary ticket cards for the workspace board.")]
+    #[tool(
+        description = "Write or update the executive summary ticket cards for the workspace board."
+    )]
     pub async fn write_summary(
         &self,
         Parameters(params): Parameters<WriteSummaryParams>,
@@ -415,12 +426,14 @@ impl PiqadoMcpServer {
                 }),
             )
             .await?;
-        Ok(CallToolResult::success(vec![rmcp::model::ContentBlock::text(
-            serde_json::to_string_pretty(&res).unwrap_or_default(),
-        )]))
+        Ok(CallToolResult::success(vec![
+            rmcp::model::ContentBlock::text(serde_json::to_string_pretty(&res).unwrap_or_default()),
+        ]))
     }
 
-    #[tool(description = "List all questions on the workspace board, optionally filtered by section.")]
+    #[tool(
+        description = "List all questions on the workspace board, optionally filtered by section."
+    )]
     pub async fn list_questions(
         &self,
         Parameters(params): Parameters<ListQuestionsParams>,
@@ -438,8 +451,10 @@ impl PiqadoMcpServer {
                 .collect(),
             None => record.questions,
         };
-        Ok(CallToolResult::success(vec![rmcp::model::ContentBlock::text(
-            serde_json::to_string_pretty(&questions).unwrap_or_default(),
-        )]))
+        Ok(CallToolResult::success(vec![
+            rmcp::model::ContentBlock::text(
+                serde_json::to_string_pretty(&questions).unwrap_or_default(),
+            ),
+        ]))
     }
 }

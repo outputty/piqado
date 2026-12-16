@@ -92,7 +92,10 @@ fn render_flowchart(lines: &[&str], dir: FlowDir) -> Option<Vec<String>> {
     match dir {
         FlowDir::Lr => {
             for edge in &edges {
-                let from_txt = labels.get(&edge.from).map(String::as_str).unwrap_or(&edge.from);
+                let from_txt = labels
+                    .get(&edge.from)
+                    .map(String::as_str)
+                    .unwrap_or(&edge.from);
                 let to_txt = labels.get(&edge.to).map(String::as_str).unwrap_or(&edge.to);
                 let b1 = draw_box(from_txt);
                 let b2 = draw_box(to_txt);
@@ -109,7 +112,10 @@ fn render_flowchart(lines: &[&str], dir: FlowDir) -> Option<Vec<String>> {
         FlowDir::Td => {
             // Render linear chain or edge-by-edge top-down boxes
             for (i, edge) in edges.iter().enumerate() {
-                let from_txt = labels.get(&edge.from).map(String::as_str).unwrap_or(&edge.from);
+                let from_txt = labels
+                    .get(&edge.from)
+                    .map(String::as_str)
+                    .unwrap_or(&edge.from);
                 let to_txt = labels.get(&edge.to).map(String::as_str).unwrap_or(&edge.to);
                 if i == 0 || edges[i - 1].to != edge.from {
                     out.extend(draw_box(from_txt));
@@ -151,7 +157,9 @@ fn register_node(
     if let Some(l) = lbl {
         labels.insert(id.to_string(), l);
     } else {
-        labels.entry(id.to_string()).or_insert_with(|| id.to_string());
+        labels
+            .entry(id.to_string())
+            .or_insert_with(|| id.to_string());
     }
 }
 

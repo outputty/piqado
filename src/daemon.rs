@@ -27,8 +27,8 @@ use crate::agents::pi_rpc::{request_context_via_bridge, run_pi_rpc};
 use crate::agents::sampling::{peer_supports_sampling, request_sampling_reply};
 use crate::agents::{AgentError, SessionContext};
 use crate::board::{
-    AnswerBy, AskInput, BoardError, MessageFrom, Question, QuestionStatus, Revision,
-    ThreadMessage, TicketSummary,
+    AnswerBy, AskInput, BoardError, MessageFrom, Question, QuestionStatus, Revision, ThreadMessage,
+    TicketSummary,
 };
 use crate::mcp::PiqadoMcpServer;
 use crate::store::{
@@ -279,7 +279,9 @@ fn check_bearer(headers: &HeaderMap, expected: &str) -> Result<(), StatusCode> {
     Ok(())
 }
 
-async fn handle_health(State(state): State<DaemonState>) -> Result<Json<HealthResponse>, StatusCode> {
+async fn handle_health(
+    State(state): State<DaemonState>,
+) -> Result<Json<HealthResponse>, StatusCode> {
     let _guard = state.lock.lock().await;
     let boards = state
         .store
@@ -724,7 +726,16 @@ pub async fn run_daemon(data_dir: Option<PathBuf>, port: u16) -> Result<(), Daem
 pub async fn spawn_daemon_task_with_state(
     data_dir: PathBuf,
     port: u16,
-) -> Result<(SocketAddr, String, DaemonState, oneshot::Sender<()>, tokio::task::JoinHandle<()>), DaemonError> {
+) -> Result<
+    (
+        SocketAddr,
+        String,
+        DaemonState,
+        oneshot::Sender<()>,
+        tokio::task::JoinHandle<()>,
+    ),
+    DaemonError,
+> {
     let store = BoardStore::new(Some(data_dir))?;
     let token = ensure_token(store.data_dir())?;
     let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port))).await?;
@@ -773,7 +784,15 @@ pub async fn spawn_daemon_task_with_state(
 pub async fn spawn_daemon_task(
     data_dir: PathBuf,
     port: u16,
-) -> Result<(SocketAddr, String, oneshot::Sender<()>, tokio::task::JoinHandle<()>), DaemonError> {
+) -> Result<
+    (
+        SocketAddr,
+        String,
+        oneshot::Sender<()>,
+        tokio::task::JoinHandle<()>,
+    ),
+    DaemonError,
+> {
     let (addr, token, _state, tx, handle) = spawn_daemon_task_with_state(data_dir, port).await?;
     Ok((addr, token, tx, handle))
 }
