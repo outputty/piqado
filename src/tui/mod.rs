@@ -1124,6 +1124,22 @@ pub async fn execute_action(
                 )
                 .await?;
         }
+        TuiAction::PickDiscussionChoice {
+            workspace_dir,
+            index,
+            choice,
+        } => {
+            client
+                .rpc(
+                    "board.pick_discussion_choice",
+                    serde_json::json!({
+                        "workspace_dir": workspace_dir,
+                        "index": index,
+                        "choice": choice,
+                    }),
+                )
+                .await?;
+        }
         TuiAction::ArchiveBoard { workspace_dir } => {
             client
                 .rpc(
@@ -1347,10 +1363,15 @@ pub async fn run_tui(
     );
 
     let mut events = EventStream::new();
+    let mut anim_interval = tokio::time::interval(Duration::from_millis(350));
+    anim_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let res: Result<(), Box<dyn std::error::Error + Send + Sync>> = loop {
         terminal.draw(|f| render(f, &mut app))?;
 
         tokio::select! {
+            _ = anim_interval.tick(), if app.is_discussion_replying() => {
+                app.anim_tick = app.anim_tick.wrapping_add(1);
+            }
             Some(Ok(evt)) = events.next() => {
                 let action = match evt {
                     Event::Key(k) => app.handle_key(k),

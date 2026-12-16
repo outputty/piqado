@@ -86,3 +86,13 @@ pub fn agent_model(available: &[String], session: Option<&str>) -> Option<String
 pub fn summary_model(available: &[String], session: Option<&str>) -> Option<String> {
     newest_of_family("hydrogen", available, session)
 }
+
+/// Picks a fast model for interactive Discussion replies (Hydrogen with `:low` thinking).
+pub fn discussion_model(available: &[String], session: Option<&str>) -> Option<String> {
+    let base = summary_model(available, session)?;
+    if base.contains(':') {
+        Some(base)
+    } else {
+        Some(format!("{base}:low"))
+    }
+}
