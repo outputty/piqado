@@ -7,7 +7,7 @@ use ratatui::Frame;
 use crate::board::{MessageFrom, Question, QuestionBoard, QuestionStatus};
 use crate::tui::app::{ActivePage, App, Focus};
 use crate::tui::markdown::{highlight_code, render_markdown};
-use crate::tui::{render_composer, render_scrollable_body};
+use crate::tui::{render_composer, render_scrollable_body, render_scrollable_lines};
 
 pub fn render_question_page(
     frame: &mut Frame,
@@ -16,6 +16,9 @@ pub fn render_question_page(
     board: &QuestionBoard,
     code: &str,
 ) {
+    app.layout.question_area = None;
+    app.layout.answers_area = None;
+    app.layout.discussion_area = None;
     app.layout.breadcrumb_links.clear();
     app.layout.option_rows.clear();
     app.layout.answer_button = None;
@@ -53,7 +56,7 @@ pub fn render_question_page(
         option_line_offsets.push((answer_lines.len(), idx));
 
         let is_focused =
-            app.focus == Focus::Main && !app.is_composing() && app.focused_option == idx;
+            app.focus == Focus::Answers && !app.is_composing() && app.focused_option == idx;
         let cursor = if is_focused { "▸" } else { " " };
         let style = if excluded.is_some() {
             Style::default().fg(Color::DarkGray)
@@ -154,115 +157,168 @@ pub fn render_question_page(
         }
     }
 
-    let answers_h = ((answer_lines.len() as u16) + 2).min(area.height.saturating_div(2).max(5));
-    let disc_h = if disc_lines.is_empty() {
-        0
+    // Determine panel areas (full-screen zoom vs wide side-by-side vs narrow stacked).
+    let (question_area, answers_area, disc_area, composer_area) = if app.zoomed {
+        match app.focus {
+            Focus::Question => (Some(area), None, None, None),
+            Focus::Answers => (None, Some(area), None, None),
+            Focus::Discussion if !disc_lines.is_empty() => (None, None, Some(area), None),
+            _ => (Some(area), None, None, None),
+        }
     } else {
-        ((disc_lines.len() as u16) + 2).min(10)
+        let answers_h = ((answer_lines.len() as u16) + 2).min(area.height.saturating_div(2).max(5));
+        let side_by_side = !disc_lines.is_empty() && area.width >= 85;
+        if side_by_side {
+            let cols = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Percentage(62), Constraint::Percentage(38)])
+                .split(area);
+            let left = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Min(5),
+                    Constraint::Length(answers_h),
+                    Constraint::Length(3),
+                ])
+                .split(cols[0]);
+            (Some(left[0]), Some(left[1]), Some(cols[1]), Some(left[2]))
+        } else if !disc_lines.is_empty() {
+            let disc_h = ((disc_lines.len() as u16) + 2).min(10);
+            let rows = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Min(5),
+                    Constraint::Length(answers_h),
+                    Constraint::Length(disc_h),
+                    Constraint::Length(3),
+                ])
+                .split(area);
+            (Some(rows[0]), Some(rows[1]), Some(rows[2]), Some(rows[3]))
+        } else {
+            let rows = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Min(5),
+                    Constraint::Length(answers_h),
+                    Constraint::Length(3),
+                ])
+                .split(area);
+            (Some(rows[0]), Some(rows[1]), None, Some(rows[2]))
+        }
     };
 
-    let mut constraints = vec![Constraint::Min(5), Constraint::Length(answers_h)];
-    if disc_h > 0 {
-        constraints.push(Constraint::Length(disc_h));
-    }
-    constraints.push(Constraint::Length(3));
-
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints(constraints)
-        .split(area);
-
-    let question_area = chunks[0];
-    let answers_area = chunks[1];
-    let (disc_area, composer_area) = if disc_h > 0 {
-        (Some(chunks[2]), chunks[3])
-    } else {
-        (None, chunks[2])
-    };
+    app.layout.question_area = question_area;
+    app.layout.answers_area = answers_area;
+    app.layout.discussion_area = disc_area;
 
     // 1. Question container with clickable breadcrumbs in the container label
-    let (crumb_line, crumb_links) = build_clickable_breadcrumbs(board, q, question_area);
-    app.layout.breadcrumb_links = crumb_links;
+    if let Some(q_area) = question_area {
+        let (crumb_line, crumb_links) = build_clickable_breadcrumbs(
+            board,
+            q,
+            q_area,
+            app.zoomed && app.focus == Focus::Question,
+        );
+        app.layout.breadcrumb_links = crumb_links;
 
-    let q_block = Block::default()
-        .title(crumb_line)
-        .borders(Borders::ALL)
-        .padding(Padding::new(2, 2, 1, 0))
-        .border_style(Style::default().fg(Color::DarkGray));
-    let q_inner = q_block.inner(question_area);
-    frame.render_widget(q_block, question_area);
+        let q_border = if app.focus == Focus::Question && !app.is_composing() {
+            Color::Cyan
+        } else {
+            Color::DarkGray
+        };
+        let q_block = Block::default()
+            .title(crumb_line)
+            .borders(Borders::ALL)
+            .padding(Padding::new(2, 2, 1, 0))
+            .border_style(Style::default().fg(q_border));
+        let q_inner = q_block.inner(q_area);
+        frame.render_widget(q_block, q_area);
 
-    let mut q_lines: Vec<Line<'static>> = Vec::new();
-    q_lines.push(Line::from(Span::styled(
-        format!("{}: {}", q.code, q.question),
-        Style::default()
-            .fg(Color::White)
-            .add_modifier(Modifier::BOLD),
-    )));
-    q_lines.push(Line::from(""));
-
-    if let Some(ref desc) = q.description {
-        q_lines.extend(render_markdown(desc, app.show_raw_mermaid));
-        q_lines.push(Line::from(""));
-    }
-
-    if let Some(ref ex) = q.example {
+        let mut q_lines: Vec<Line<'static>> = Vec::new();
         q_lines.push(Line::from(Span::styled(
-            "Example:",
+            format!("{}: {}", q.code, q.question),
             Style::default()
-                .fg(Color::Gray)
+                .fg(Color::White)
                 .add_modifier(Modifier::BOLD),
         )));
-        q_lines.extend(highlight_code(ex, Some("ts")));
-    }
+        q_lines.push(Line::from(""));
 
-    render_scrollable_body(frame, q_inner, app, q_lines);
+        if let Some(ref desc) = q.description {
+            q_lines.extend(render_markdown(desc, app.show_raw_mermaid));
+            q_lines.push(Line::from(""));
+        }
+
+        if let Some(ref ex) = q.example {
+            q_lines.push(Line::from(Span::styled(
+                "Example:",
+                Style::default()
+                    .fg(Color::Gray)
+                    .add_modifier(Modifier::BOLD),
+            )));
+            q_lines.extend(highlight_code(ex, Some("ts")));
+        }
+
+        render_scrollable_body(frame, q_inner, app, q_lines);
+    }
 
     // 2. Answers container
-    let answers_title = if q.multiple {
-        " Answers (multi-select) "
-    } else {
-        " Answers "
-    };
-    let answers_border = if app.focus == Focus::Main && !app.is_composing() {
-        Color::Cyan
-    } else {
-        Color::DarkGray
-    };
-    let answers_block = Block::default()
-        .title(answers_title)
-        .borders(Borders::ALL)
-        .padding(Padding::new(2, 2, 0, 0))
-        .border_style(Style::default().fg(answers_border));
-    let ans_inner = answers_block.inner(answers_area);
-    frame.render_widget(answers_block, answers_area);
-
-    for (offset, opt_idx) in option_line_offsets {
-        let y = ans_inner.y + offset as u16;
-        if y < ans_inner.y + ans_inner.height {
-            app.layout
-                .option_rows
-                .push((Rect::new(ans_inner.x, y, ans_inner.width, 1), opt_idx));
-        }
-    }
-    let btn_y = ans_inner.y + btn_line_offset as u16;
-    if btn_y < ans_inner.y + ans_inner.height {
-        app.layout.answer_button = Some(Rect::new(ans_inner.x, btn_y, 8, 1));
-        app.layout.undo_button = Some(Rect::new(ans_inner.x + 10, btn_y, 6, 1));
-    }
-
-    frame.render_widget(
-        Paragraph::new(answer_lines).wrap(Wrap { trim: false }),
-        ans_inner,
-    );
-
-    // 3. Discussion container (when rounds exist)
-    if let Some(d_area) = disc_area {
-        let disc_block = Block::default()
-            .title(" Discussion ")
+    if let Some(a_area) = answers_area {
+        let answers_title = match (q.multiple, app.zoomed && app.focus == Focus::Answers) {
+            (true, true) => " Answers (multi-select) [zoomed - z/Esc] ",
+            (true, false) => " Answers (multi-select) ",
+            (false, true) => " Answers [zoomed - z/Esc] ",
+            (false, false) => " Answers ",
+        };
+        let answers_border = if app.focus == Focus::Answers && !app.is_composing() {
+            Color::Cyan
+        } else {
+            Color::DarkGray
+        };
+        let answers_block = Block::default()
+            .title(answers_title)
             .borders(Borders::ALL)
             .padding(Padding::new(2, 2, 0, 0))
-            .border_style(Style::default().fg(Color::DarkGray));
+            .border_style(Style::default().fg(answers_border));
+        let ans_inner = answers_block.inner(a_area);
+        frame.render_widget(answers_block, a_area);
+
+        for (offset, opt_idx) in option_line_offsets {
+            let y = ans_inner.y + offset as u16;
+            if y < ans_inner.y + ans_inner.height {
+                app.layout
+                    .option_rows
+                    .push((Rect::new(ans_inner.x, y, ans_inner.width, 1), opt_idx));
+            }
+        }
+        let btn_y = ans_inner.y + btn_line_offset as u16;
+        if btn_y < ans_inner.y + ans_inner.height {
+            app.layout.answer_button = Some(Rect::new(ans_inner.x, btn_y, 8, 1));
+            app.layout.undo_button = Some(Rect::new(ans_inner.x + 10, btn_y, 6, 1));
+        }
+
+        frame.render_widget(
+            Paragraph::new(answer_lines).wrap(Wrap { trim: false }),
+            ans_inner,
+        );
+    }
+
+    // 3. Discussion container (right side on wide screens, below Answers when collapsed/narrow)
+    if let Some(d_area) = disc_area {
+        let disc_title = if app.zoomed && app.focus == Focus::Discussion {
+            " Discussion [zoomed - z/Esc] "
+        } else {
+            " Discussion "
+        };
+        let disc_border = if app.focus == Focus::Discussion && !app.is_composing() {
+            Color::Cyan
+        } else {
+            Color::DarkGray
+        };
+        let disc_block = Block::default()
+            .title(disc_title)
+            .borders(Borders::ALL)
+            .padding(Padding::new(2, 2, 1, 0))
+            .border_style(Style::default().fg(disc_border));
         let d_inner = disc_block.inner(d_area);
         frame.render_widget(disc_block, d_area);
 
@@ -285,19 +341,24 @@ pub fn render_question_page(
             }
         }
 
-        frame.render_widget(
-            Paragraph::new(disc_lines).wrap(Wrap { trim: false }),
+        render_scrollable_lines(
+            frame,
             d_inner,
+            &mut app.discussion_scroll,
+            &mut app.discussion_scroll_max,
+            disc_lines,
         );
     }
 
     // 4. Composer
-    let title = if app.is_composing() {
-        " Composer (Enter send • Shift+Enter newline • Esc back) "
-    } else {
-        " ↑↓ select • Space toggle • Enter submit • Tab sidebar • i ask • u undo • m mermaid "
-    };
-    render_composer(frame, composer_area, app, title);
+    if let Some(c_area) = composer_area {
+        let title = if app.is_composing() {
+            " Composer (Enter send • Shift+Enter newline • Esc back) "
+        } else {
+            " ↑↓ select • Space toggle • Enter submit • Tab panel • z zoom • i ask • u undo • m mermaid "
+        };
+        render_composer(frame, c_area, app, title);
+    }
 }
 
 /// Builds the styled breadcrumb `Line` for the Question container border title and records
@@ -306,6 +367,7 @@ fn build_clickable_breadcrumbs(
     board: &QuestionBoard,
     q: &Question,
     container: Rect,
+    zoomed: bool,
 ) -> (Line<'static>, Vec<(Rect, ActivePage)>) {
     let mut chain = vec![q.code.clone()];
     let mut cur = q.parent.clone();
@@ -317,10 +379,10 @@ fn build_clickable_breadcrumbs(
 
     let sec = q.section.as_deref().unwrap_or("General").to_string();
     let status_badge = match q.status {
-        QuestionStatus::Open if q.blocking => " [BLOCKING] ",
-        QuestionStatus::Open => " [open] ",
-        QuestionStatus::Final => " [answered] ",
-        QuestionStatus::Dropped => " [dropped] ",
+        QuestionStatus::Open if q.blocking => " [BLOCKING]",
+        QuestionStatus::Open => " [open]",
+        QuestionStatus::Final => " [answered]",
+        QuestionStatus::Dropped => " [dropped]",
     };
 
     // Border title starts at `container.x + 1` on `container.y`.
@@ -331,7 +393,6 @@ fn build_clickable_breadcrumbs(
 
     let mut links = Vec::new();
 
-    // Section segment (clickable -> ActivePage::Section)
     let sec_w = sec.chars().count() as u16;
     links.push((Rect::new(x, y, sec_w, 1), ActivePage::Section(sec.clone())));
     spans.push(Span::styled(
@@ -342,7 +403,6 @@ fn build_clickable_breadcrumbs(
     ));
     x = x.saturating_add(sec_w);
 
-    // Question chain segments (clickable -> ActivePage::Question)
     for (idx, code) in chain.iter().enumerate() {
         spans.push(Span::styled(" > ", Style::default().fg(Color::DarkGray)));
         x = x.saturating_add(3);
@@ -367,6 +427,14 @@ fn build_clickable_breadcrumbs(
         status_badge,
         Style::default().fg(Color::Yellow),
     ));
+    if zoomed {
+        spans.push(Span::styled(
+            " [zoomed - z/Esc] ",
+            Style::default().fg(Color::Cyan),
+        ));
+    } else {
+        spans.push(Span::raw(" "));
+    }
 
     (Line::from(spans), links)
 }

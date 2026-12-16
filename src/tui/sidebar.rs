@@ -21,8 +21,13 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut App) {
     } else {
         Color::DarkGray
     };
+    let title = if app.zoomed && app.focus == Focus::Sidebar {
+        " piqado [zoomed - z/Esc] "
+    } else {
+        " piqado "
+    };
     let block = Block::default()
-        .title(" piqado ")
+        .title(title)
         .borders(Borders::ALL)
         .padding(Padding::new(1, 1, 1, 0))
         .border_style(Style::default().fg(border_color));

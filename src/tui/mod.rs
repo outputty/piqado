@@ -17,7 +17,7 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Line;
 use ratatui::widgets::{
-    Block, Borders, Padding, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap,
+    Block, Borders, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap,
 };
 use ratatui::Frame;
 use tokio::sync::mpsc;
@@ -25,7 +25,7 @@ use tokio::sync::mpsc;
 use crate::board::AnswerBy;
 use crate::daemon::{ensure_daemon, DaemonClient};
 use crate::store::BoardRecord;
-use crate::tui::app::{ActivePage, App, TuiAction};
+use crate::tui::app::{ActivePage, App, Focus, TuiAction};
 use crate::tui::question::render_question_page;
 use crate::tui::section::render_section_page;
 use crate::tui::sidebar::render_sidebar;
@@ -40,9 +40,19 @@ enum AppEvent {
 /// Renders the entire TUI frame onto `frame` (used both by the live terminal loop and `TestBackend`).
 pub fn render(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
-    let collapsed = app.is_sidebar_collapsed(area.width);
 
-    let main_outer = if collapsed {
+    if app.zoomed && app.focus == Focus::Sidebar {
+        app.layout.main_area = Rect::default();
+        app.layout.question_area = None;
+        app.layout.answers_area = None;
+        app.layout.discussion_area = None;
+        app.layout.composer_area = None;
+        render_sidebar(frame, area, app);
+        return;
+    }
+
+    let collapsed = app.zoomed || app.is_sidebar_collapsed(area.width);
+    let main_area = if collapsed {
         app.layout.sidebar_area = Rect::default();
         app.layout.workspace_tabs.clear();
         app.layout.sidebar_items.clear();
@@ -56,11 +66,6 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         chunks[1]
     };
 
-    let pad_h = if main_outer.width >= 50 { 3 } else { 1 };
-    let pad_v = if main_outer.height >= 16 { 1 } else { 0 };
-    let main_area = Block::default()
-        .padding(Padding::new(pad_h, pad_h, pad_v, pad_v))
-        .inner(main_outer);
     app.layout.main_area = main_area;
 
     let Some(record) = app.current_board().cloned() else {
@@ -86,20 +91,35 @@ pub(crate) fn render_scrollable_body(
     app: &mut App,
     lines: Vec<Line<'static>>,
 ) {
+    render_scrollable_lines(
+        frame,
+        area,
+        &mut app.scroll_offset,
+        &mut app.scroll_max,
+        lines,
+    );
+}
+
+pub(crate) fn render_scrollable_lines(
+    frame: &mut Frame,
+    area: Rect,
+    offset: &mut u16,
+    max: &mut u16,
+    lines: Vec<Line<'static>>,
+) {
     let total_lines = lines.len() as u16;
-    app.scroll_max = total_lines.saturating_sub(area.height);
-    app.scroll_offset = app.scroll_offset.min(app.scroll_max);
+    *max = total_lines.saturating_sub(area.height);
+    *offset = (*offset).min(*max);
 
     frame.render_widget(
         Paragraph::new(lines)
             .wrap(Wrap { trim: false })
-            .scroll((app.scroll_offset, 0)),
+            .scroll((*offset, 0)),
         area,
     );
 
-    if app.scroll_max > 0 {
-        let mut sb_state =
-            ScrollbarState::new(app.scroll_max as usize).position(app.scroll_offset as usize);
+    if *max > 0 {
+        let mut sb_state = ScrollbarState::new(*max as usize).position(*offset as usize);
         frame.render_stateful_widget(
             Scrollbar::new(ScrollbarOrientation::VerticalRight),
             area,
