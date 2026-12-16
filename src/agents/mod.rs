@@ -31,13 +31,22 @@ pub enum AgentError {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SessionContext {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        alias = "firstUserMessage",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub first_user_message: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "recentReplies")]
     pub recent_replies: Vec<String>,
-    #[serde(default)]
+    #[serde(default, alias = "availableModels")]
     pub available_models: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        alias = "activeModel",
+        alias = "sessionModel",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub session_model: Option<String>,
 }
 

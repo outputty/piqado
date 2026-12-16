@@ -470,22 +470,14 @@ impl QuestionBoard {
         });
     }
 
-    /// Records the linked session's reply to an unanswered user steering message in Discussion.
-    pub fn add_steer_reply(&mut self, text: impl Into<String>) -> bool {
-        let waiting_for_reply = self
-            .summary
-            .thread
-            .last()
-            .is_some_and(|m| m.from == MessageFrom::User);
-        if !waiting_for_reply {
-            return false;
-        }
+    /// Appends a reply from the Discussion child agent or linked session to the Discussion thread.
+    pub fn add_discussion_reply(&mut self, from: MessageFrom, text: impl Into<String>) -> bool {
         let reply = text.into();
         if reply.trim().is_empty() {
             return false;
         }
         self.summary.thread.push(ThreadMessage {
-            from: MessageFrom::Session,
+            from,
             text: reply,
             at: Some(Utc::now().to_rfc3339()),
             summary: None,
@@ -496,6 +488,19 @@ impl QuestionBoard {
             images: Vec::new(),
         });
         true
+    }
+
+    /// Records the linked session's reply to an unanswered user steering message in Discussion.
+    pub fn add_steer_reply(&mut self, text: impl Into<String>) -> bool {
+        let waiting_for_reply = self
+            .summary
+            .thread
+            .last()
+            .is_some_and(|m| m.from == MessageFrom::User);
+        if !waiting_for_reply {
+            return false;
+        }
+        self.add_discussion_reply(MessageFrom::Session, text)
     }
 
     pub fn summarize_steer(&mut self, round: usize, summary: impl Into<String>) {

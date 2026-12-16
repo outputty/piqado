@@ -86,7 +86,12 @@ pub fn render_discussion_window(
                         .collect();
                     format!(" {}", names.join(" "))
                 };
-                disc_lines.push(Line::from(format!("  {who}: {}{img_tag}", msg.text)));
+                let mut msg_lines = msg.text.lines();
+                let first_line = msg_lines.next().unwrap_or("");
+                disc_lines.push(Line::from(format!("  {who}: {first_line}{img_tag}")));
+                for cont in msg_lines {
+                    disc_lines.push(Line::from(format!("    {cont}")));
+                }
                 if let Some(ref choices) = msg.choices {
                     let row_offset = disc_lines.len();
                     let mut rel_x: u16 = 4;
@@ -111,6 +116,20 @@ pub fn render_discussion_window(
                 }
             }
         }
+    }
+
+    if board
+        .summary_snapshot()
+        .thread
+        .last()
+        .is_some_and(|m| m.from == MessageFrom::User)
+    {
+        disc_lines.push(Line::from(Span::styled(
+            "  agent: thinking…",
+            Style::default()
+                .fg(Color::DarkGray)
+                .add_modifier(Modifier::ITALIC),
+        )));
     }
 
     if disc_lines.is_empty() {

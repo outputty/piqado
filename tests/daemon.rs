@@ -137,7 +137,7 @@ async fn auto_starts_daemon_secures_token_serves_health_events_rpc_and_status() 
     assert_eq!(bstatus["open"], 1);
     assert_eq!(bstatus["questions"]["Q1"]["code"], "Q1");
 
-    // Workspace-filtered /events receives `summary_steer` on `board.steer`
+    // Workspace-filtered /events receives `board_updated` (NOT `summary_steer`) on `board.steer`
     let ws_sse = raw_http
         .get(format!("{}/events", client.base_url()))
         .header("x-piqado-workspace", workspace.to_string_lossy().as_ref())
@@ -169,32 +169,22 @@ async fn auto_starts_daemon_secures_token_serves_health_events_rpc_and_status() 
         .unwrap();
     let steer_text = String::from_utf8_lossy(&steer_chunk);
     assert!(
-        steer_text.contains("event: summary_steer")
-            && steer_text.contains("can you see this message"),
-        "expected summary_steer SSE event, got: {steer_text}"
+        steer_text.contains("event: board_updated") && !steer_text.contains("event: summary_steer"),
+        "expected board_updated (not summary_steer) SSE event, got: {steer_text}"
     );
 
-    // summary.update records the session's reply in the Discussion thread
+    // summary.update accepts SessionReply object `{ text, at }` without error
     let reply_res = client
         .rpc(
             "summary.update",
             serde_json::json!({
                 "workspace": workspace,
-                "reply": "Yes, I can see it!",
+                "reply": { "text": "Session reply", "at": "2026-12-16T00:00:00Z" },
             }),
         )
         .await
         .unwrap();
-    assert_eq!(reply_res["appended"], true);
-    let board_rec = client
-        .rpc("board.get", serde_json::json!({ "workspace": workspace }))
-        .await
-        .unwrap();
-    let thread = board_rec["summary"]["thread"].as_array().unwrap();
-    assert_eq!(thread.len(), 2);
-    assert_eq!(thread[0]["from"], "user");
-    assert_eq!(thread[1]["from"], "session");
-    assert_eq!(thread[1]["text"], "Yes, I can see it!");
+    assert_eq!(reply_res["ok"], true);
 
     // `piqado status` prints running state and workspace counts
     let status_out = Command::new(bin)

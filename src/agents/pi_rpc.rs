@@ -61,6 +61,9 @@ pub async fn run_pi_rpc(
     cmd.arg("--mode")
         .arg("rpc")
         .arg("--no-session")
+        .arg("--tools")
+        .arg("read,grep,find,ls")
+        .env("PIQADO_CHILD_AGENT", "1")
         .current_dir(workspace_dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -88,6 +91,7 @@ pub async fn run_pi_rpc(
 
     let init_msg = serde_json::json!({
         "type": "prompt",
+        "message": prompt,
         "prompt": prompt,
         "sessionContext": ctx,
         "tools": [
@@ -102,50 +106,126 @@ pub async fn run_pi_rpc(
     stdin.flush().await?;
 
     let mut lines = BufReader::new(stdout).lines();
-    let mut final_text = None;
+    let mut final_text: Option<String> = None;
+    let mut last_assistant_text: Option<String> = None;
 
-    while let Some(line) = lines.next_line().await? {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Ok(msg) = serde_json::from_str::<PiRpcOutput>(trimmed) {
-            match msg {
-                PiRpcOutput::ToolCall {
-                    id,
-                    name,
-                    arguments,
-                } => {
-                    let result = dispatch_agent_tool(state, workspace_dir, &name, arguments).await;
-                    let resp = match result {
-                        Ok(val) => serde_json::json!({
-                            "type": "tool_result",
-                            "id": id,
-                            "ok": true,
-                            "result": val,
-                        }),
-                        Err(err) => serde_json::json!({
-                            "type": "tool_result",
-                            "id": id,
-                            "ok": false,
-                            "error": err,
-                        }),
-                    };
-                    stdin.write_all(format!("{resp}\n").as_bytes()).await?;
-                    stdin.flush().await?;
+    let read_result = tokio::time::timeout(Duration::from_secs(120), async {
+        while let Some(line) = lines.next_line().await? {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(msg) = serde_json::from_str::<PiRpcOutput>(trimmed) {
+                match msg {
+                    PiRpcOutput::ToolCall {
+                        id,
+                        name,
+                        arguments,
+                    } => {
+                        let result =
+                            dispatch_agent_tool(state, workspace_dir, &name, arguments).await;
+                        let resp = match result {
+                            Ok(val) => serde_json::json!({
+                                "type": "tool_result",
+                                "id": id,
+                                "ok": true,
+                                "result": val,
+                            }),
+                            Err(err) => serde_json::json!({
+                                "type": "tool_result",
+                                "id": id,
+                                "ok": false,
+                                "error": err,
+                            }),
+                        };
+                        stdin.write_all(format!("{resp}\n").as_bytes()).await?;
+                        stdin.flush().await?;
+                    }
+                    PiRpcOutput::Final { text } => {
+                        final_text = Some(text);
+                        break;
+                    }
                 }
-                PiRpcOutput::Final { text } => {
-                    final_text = Some(text);
-                    break;
+                continue;
+            }
+
+            // Real `pi --mode rpc` JSONL protocol
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                match val.get("type").and_then(|v| v.as_str()) {
+                    Some("response")
+                        if val.get("command").and_then(|v| v.as_str()) == Some("prompt")
+                            && val.get("success").and_then(|v| v.as_bool()) == Some(false) =>
+                    {
+                        let err = val
+                            .get("error")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("pi prompt failed");
+                        return Err(AgentError::PiRpc(err.to_string()));
+                    }
+                    Some("message_end") | Some("turn_end") => {
+                        if let Some(text) = extract_assistant_text(val.get("message")) {
+                            last_assistant_text = Some(text);
+                        }
+                    }
+                    Some("agent_end") => {
+                        if last_assistant_text.is_none() {
+                            if let Some(messages) = val.get("messages").and_then(|v| v.as_array()) {
+                                for m in messages.iter().rev() {
+                                    if let Some(text) = extract_assistant_text(Some(m)) {
+                                        last_assistant_text = Some(text);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        final_text = last_assistant_text.take();
+                        break;
+                    }
+                    _ => {}
                 }
             }
         }
-    }
+        Ok::<(), AgentError>(())
+    })
+    .await;
 
     drop(stdin);
-    let _ = child.wait().await;
+    match read_result {
+        Ok(Ok(())) => {
+            let _ = child.wait().await;
+        }
+        Ok(Err(e)) => {
+            let _ = child.kill().await;
+            return Err(e);
+        }
+        Err(_) => {
+            let _ = child.kill().await;
+            return Err(AgentError::PiRpc("pi rpc timed out after 120s".to_string()));
+        }
+    }
 
     final_text.ok_or_else(|| AgentError::PiRpc("pi rpc exited without final reply".into()))
+}
+
+fn extract_assistant_text(message: Option<&serde_json::Value>) -> Option<String> {
+    let msg = message?;
+    if msg.get("role").and_then(|v| v.as_str()) != Some("assistant") {
+        return None;
+    }
+    let content = msg.get("content")?;
+    if let Some(s) = content.as_str() {
+        let trimmed = s.trim();
+        return (!trimmed.is_empty()).then(|| trimmed.to_string());
+    }
+    let blocks = content.as_array()?;
+    let joined: String = blocks
+        .iter()
+        .filter(|b| b.get("type").and_then(|t| t.as_str()) == Some("text"))
+        .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
+        .collect::<Vec<_>>()
+        .join("");
+    let trimmed = joined.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
 async fn dispatch_agent_tool(
