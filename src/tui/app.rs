@@ -104,15 +104,26 @@ pub struct TextSelection {
     pub bounds: Rect,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResizeHandle {
+    Sidebar,
+    MainVsLogHorizontal,
+    MainVsLogVertical,
+    QuestionVsAnswers,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct LayoutAreas {
+    pub body_area: Rect,
     pub sidebar_area: Rect,
     pub main_area: Rect,
+    pub question_page_area: Rect,
     pub question_area: Option<Rect>,
     pub answers_area: Option<Rect>,
     pub action_log_area: Option<Rect>,
     pub discussion_window_area: Option<Rect>,
     pub answers_modal_area: Option<Rect>,
+    pub resize_handles: Vec<(Rect, ResizeHandle)>,
     pub workspace_tabs: Vec<(Rect, usize)>,
     pub send_plan_button: Option<Rect>,
     pub hide_answered_rect: Option<Rect>,
@@ -165,6 +176,11 @@ pub struct App {
     pub sidebar_scroll_max: u16,
     pub drag_anchor: Option<(u16, u16)>,
     pub selection: Option<TextSelection>,
+    pub active_resize: Option<ResizeHandle>,
+    pub sidebar_width: u16,
+    pub main_col_pct: u16,
+    pub action_log_height: Option<u16>,
+    pub answers_height: Option<u16>,
     pub last_screen: Vec<Vec<char>>,
     pub status_message: Option<String>,
     pub layout: LayoutAreas,
@@ -218,6 +234,11 @@ impl App {
             sidebar_scroll_max: 0,
             drag_anchor: None,
             selection: None,
+            active_resize: None,
+            sidebar_width: 32,
+            main_col_pct: 65,
+            action_log_height: None,
+            answers_height: None,
             last_screen: Vec::new(),
             status_message: None,
             layout: LayoutAreas::default(),
@@ -1002,6 +1023,10 @@ impl App {
             KeyCode::Char('z') => {
                 self.zoomed = !self.zoomed;
             }
+            KeyCode::Char('=') => {
+                self.reset_panel_sizes();
+                self.status_message = Some("Panel sizes reset".into());
+            }
             KeyCode::Esc => {
                 if self.discussion_open {
                     self.close_discussion();
@@ -1181,7 +1206,56 @@ impl App {
         None
     }
 
+    pub fn reset_panel_sizes(&mut self) {
+        self.sidebar_width = 32;
+        self.main_col_pct = 65;
+        self.action_log_height = None;
+        self.answers_height = None;
+    }
+
+    fn apply_resize_drag(&mut self, handle: ResizeHandle, col: u16, row: u16) {
+        match handle {
+            ResizeHandle::Sidebar => {
+                let body = self.layout.body_area;
+                if body.width > 0 {
+                    let max_w = body.width.saturating_sub(30).max(16);
+                    self.sidebar_width = col
+                        .saturating_sub(body.x)
+                        .saturating_add(1)
+                        .clamp(16, max_w);
+                }
+            }
+            ResizeHandle::MainVsLogHorizontal => {
+                let ws = self.layout.main_area;
+                if ws.width > 0 {
+                    let rel_x = col.saturating_sub(ws.x).saturating_add(1);
+                    let pct = ((rel_x as u32 * 100) / (ws.width as u32)) as u16;
+                    self.main_col_pct = pct.clamp(25, 85);
+                }
+            }
+            ResizeHandle::MainVsLogVertical => {
+                let ws = self.layout.main_area;
+                if ws.height > 0 {
+                    let bottom = ws.y.saturating_add(ws.height);
+                    let max_h = ws.height.saturating_sub(8).max(4);
+                    self.action_log_height = Some(bottom.saturating_sub(row).clamp(4, max_h));
+                }
+            }
+            ResizeHandle::QuestionVsAnswers => {
+                let page = self.layout.question_page_area;
+                if page.height > 0 {
+                    let bottom = page.y.saturating_add(page.height);
+                    let max_h = page.height.saturating_sub(5).max(5);
+                    self.answers_height = Some(bottom.saturating_sub(row).clamp(5, max_h));
+                }
+            }
+        }
+    }
+
     pub fn handle_mouse(&mut self, mouse: MouseEvent) -> Option<TuiAction> {
+        let hit_pt = |r: Rect, x: u16, y: u16| {
+            x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height
+        };
         match mouse.kind {
             MouseEventKind::ScrollDown => {
                 self.scroll_active_panel(3);
@@ -1192,6 +1266,10 @@ impl App {
                 return None;
             }
             MouseEventKind::Drag(MouseButton::Left) => {
+                if let Some(handle) = self.active_resize {
+                    self.apply_resize_drag(handle, mouse.column, mouse.row);
+                    return None;
+                }
                 if let Some(anchor) = self.drag_anchor {
                     if let Some(bounds) = self.container_inner_at(anchor.0, anchor.1) {
                         let clamped_start = clamp_to_rect(anchor, bounds);
@@ -1206,6 +1284,9 @@ impl App {
                 return None;
             }
             MouseEventKind::Up(MouseButton::Left) => {
+                if self.active_resize.take().is_some() {
+                    return None;
+                }
                 self.drag_anchor = None;
                 if let Some(sel) = self.selection.take() {
                     if sel.start != sel.end {
@@ -1222,6 +1303,19 @@ impl App {
                 return None;
             }
             MouseEventKind::Down(MouseButton::Left) => {
+                if !self.discussion_open && !self.answers_modal_open {
+                    if let Some(&(_, handle)) = self
+                        .layout
+                        .resize_handles
+                        .iter()
+                        .find(|&&(r, _)| hit_pt(r, mouse.column, mouse.row))
+                    {
+                        self.active_resize = Some(handle);
+                        self.drag_anchor = None;
+                        self.selection = None;
+                        return None;
+                    }
+                }
                 self.drag_anchor = Some((mouse.column, mouse.row));
                 self.selection = None;
             }
