@@ -6,10 +6,10 @@ use ratatui::Frame;
 
 use crate::board::{Question, QuestionBoard, QuestionStatus};
 use crate::tui::app::{ActivePage, App, ComposeTarget, Focus, InputMode, ResizeHandle};
-use crate::tui::markdown::{highlight_code, render_markdown_with_width};
+use crate::tui::markdown::render_markdown_with_width;
 use crate::tui::{
-    centered_rect, render_composer, render_scrollable_body, render_scrollable_lines,
-    wrapped_line_rows,
+    centered_rect, push_blank_if_needed, push_code_section, push_markdown_section, render_composer,
+    render_scrollable_body, render_scrollable_lines, wrapped_line_rows,
 };
 
 pub fn render_question_page(
@@ -90,19 +90,25 @@ pub fn render_question_page(
 
     if let Some(ref ans) = q.answer {
         if selected_indices.is_empty() {
-            answer_lines.push(Line::from(Span::styled(
-                format!("Answer: {ans}"),
-                Style::default()
-                    .fg(Color::Green)
-                    .add_modifier(Modifier::BOLD),
-            )));
+            push_markdown_section(
+                &mut answer_lines,
+                "Your answer",
+                Color::Green,
+                ans,
+                app.show_raw_mermaid,
+                None,
+            );
         }
     }
     if let Some(ref notes) = q.notes {
-        answer_lines.push(Line::from(Span::styled(
-            format!("Notes: {notes}"),
-            Style::default().fg(Color::Gray),
-        )));
+        push_markdown_section(
+            &mut answer_lines,
+            "Notes",
+            Color::Gray,
+            notes,
+            app.show_raw_mermaid,
+            None,
+        );
     }
 
     // Panel layout inside main content column: Question on top, Answers (+ freeform field) below.
@@ -181,22 +187,28 @@ pub fn render_question_page(
         q_lines.push(Line::from(""));
 
         if let Some(ref desc) = q.description {
+            push_blank_if_needed(&mut q_lines);
             q_lines.extend(render_markdown_with_width(
                 desc,
                 app.show_raw_mermaid,
                 md_width,
             ));
-            q_lines.push(Line::from(""));
+            push_blank_if_needed(&mut q_lines);
         }
 
         if let Some(ref ex) = q.example {
-            q_lines.push(Line::from(Span::styled(
-                "Example:",
-                Style::default()
-                    .fg(Color::Gray)
-                    .add_modifier(Modifier::BOLD),
-            )));
-            q_lines.extend(highlight_code(ex, Some("ts")));
+            if ex.trim_start().starts_with("```") {
+                push_markdown_section(
+                    &mut q_lines,
+                    "Example",
+                    Color::White,
+                    ex,
+                    app.show_raw_mermaid,
+                    md_width,
+                );
+            } else {
+                push_code_section(&mut q_lines, "Example", Color::White, ex, Some("ts"));
+            }
         }
 
         render_scrollable_body(frame, q_inner, app, q_lines);
@@ -414,23 +426,45 @@ pub fn render_answers_modal(
             )),
         );
 
-        let mut had_body = false;
+        let has_both = opt.detail.is_some() && opt.context.is_some();
         if let Some(ref detail) = opt.detail {
+            push_line(&mut lines, &mut visual_row, Line::from(""));
+            if has_both {
+                push_line(
+                    &mut lines,
+                    &mut visual_row,
+                    Line::from(Span::styled(
+                        "Details",
+                        Style::default()
+                            .fg(Color::Gray)
+                            .add_modifier(Modifier::BOLD),
+                    )),
+                );
+            }
             for dline in render_markdown_with_width(detail, app.show_raw_mermaid, md_width) {
                 push_line(&mut lines, &mut visual_row, dline);
             }
-            had_body = true;
         }
         if let Some(ref ctx) = opt.context {
-            if had_body {
-                push_line(&mut lines, &mut visual_row, Line::from(""));
+            push_line(&mut lines, &mut visual_row, Line::from(""));
+            if has_both {
+                push_line(
+                    &mut lines,
+                    &mut visual_row,
+                    Line::from(Span::styled(
+                        "Context",
+                        Style::default()
+                            .fg(Color::Gray)
+                            .add_modifier(Modifier::BOLD),
+                    )),
+                );
             }
             for cline in render_markdown_with_width(ctx, app.show_raw_mermaid, md_width) {
                 push_line(&mut lines, &mut visual_row, cline);
             }
         }
 
-        // Blank paragraph separator between answer headings
+        // Blank paragraph separator between answer sections
         push_line(&mut lines, &mut visual_row, Line::from(""));
     }
 
@@ -440,12 +474,16 @@ pub fn render_answers_modal(
                 &mut lines,
                 &mut visual_row,
                 Line::from(Span::styled(
-                    format!("Your answer: {ans}"),
+                    "Your answer",
                     Style::default()
                         .fg(Color::Green)
                         .add_modifier(Modifier::BOLD),
                 )),
             );
+            for aline in render_markdown_with_width(ans, app.show_raw_mermaid, md_width) {
+                push_line(&mut lines, &mut visual_row, aline);
+            }
+            push_line(&mut lines, &mut visual_row, Line::from(""));
         }
     }
     if let Some(ref notes) = q.notes {
@@ -453,10 +491,15 @@ pub fn render_answers_modal(
             &mut lines,
             &mut visual_row,
             Line::from(Span::styled(
-                format!("Notes: {notes}"),
-                Style::default().fg(Color::Gray),
+                "Notes",
+                Style::default()
+                    .fg(Color::Gray)
+                    .add_modifier(Modifier::BOLD),
             )),
         );
+        for nline in render_markdown_with_width(notes, app.show_raw_mermaid, md_width) {
+            push_line(&mut lines, &mut visual_row, nline);
+        }
     }
 
     // Auto-scroll to keep the focused option heading in view when moving with ↑/↓/j/k.

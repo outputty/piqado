@@ -239,8 +239,10 @@ fn renders_sidebar_question_section_summary_and_narrow_autocollapse() {
     let txt_sum = buffer_text(&term);
     assert!(txt_sum.contains("★ Summary"));
     assert!(txt_sum.contains("Export engine"));
-    assert!(txt_sum.contains("Before:"));
-    assert!(txt_sum.contains("After:"));
+    assert!(txt_sum.contains("Problem"));
+    assert!(txt_sum.contains("Solution"));
+    assert!(txt_sum.contains("Before"));
+    assert!(txt_sum.contains("After"));
     // Steering messages appear when opening the Discussion window on Summary
     app.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
     term.draw(|f| render(f, &mut app)).unwrap();
@@ -595,26 +597,60 @@ fn summary_before_after_padding_and_clickable_pr_urls() {
         })
         .collect();
 
-    let sol_idx = rows.iter().position(|r| r.contains("Solution:")).unwrap();
-    let before_idx = rows.iter().position(|r| r.contains("Before:")).unwrap();
+    let title_idx = rows
+        .iter()
+        .position(|r| r.contains("■ Idiomatic Ratatui TUI State Machine"))
+        .unwrap();
+    let prob_idx = rows.iter().position(|r| r.trim() == "Problem").unwrap();
+    let sol_idx = rows.iter().position(|r| r.trim() == "Solution").unwrap();
+    let before_idx = rows.iter().position(|r| r.trim() == "Before").unwrap();
     let before_code_idx = rows
         .iter()
         .position(|r| r.contains("pub composer_focused"))
         .unwrap();
-    let after_idx = rows.iter().position(|r| r.contains("After:")).unwrap();
+    let after_idx = rows.iter().position(|r| r.trim() == "After").unwrap();
     let after_code_idx = rows
         .iter()
         .position(|r| r.contains("pub mode: InputMode"))
         .unwrap();
 
-    // Blank line between Solution and Before:
+    // Summary title bar formats timestamp as YYYY-MM-DD HH:mm (no RFC3339 T/+00:00)
+    let top_border: String = (q_area.x..q_area.x + q_area.width)
+        .map(|x| term.backend().buffer()[(x, q_area.y)].symbol())
+        .collect();
+    assert!(
+        top_border.contains("updated after Q1 at "),
+        "top_border: {top_border}"
+    );
+    assert!(
+        !top_border.contains("+00:00") && !top_border.contains('T'),
+        "expected YYYY-MM-DD HH:mm timestamp, got: {top_border}"
+    );
+
+    // Sections are left-aligned with the top ticket header `■ ...`
+    let title_col = rows[title_idx].find('■').unwrap();
+    assert_eq!(rows[prob_idx].find("Problem").unwrap(), title_col);
+    assert_eq!(rows[sol_idx].find("Solution").unwrap(), title_col);
+    assert_eq!(rows[before_idx].find("Before").unwrap(), title_col);
+    assert_eq!(rows[after_idx].find("After").unwrap(), title_col);
+
+    // Blank line separators between Problem, Solution, Before, and After sections
+    assert!(
+        rows[prob_idx - 1].trim().is_empty(),
+        "expected blank row before Problem, got {:?}",
+        rows[prob_idx - 1]
+    );
+    assert!(
+        rows[sol_idx - 1].trim().is_empty(),
+        "expected blank row before Solution, got {:?}",
+        rows[sol_idx - 1]
+    );
     assert!(before_idx >= sol_idx + 2, "rows:\n{}", rows.join("\n"));
     assert!(
         rows[before_idx - 1].trim().is_empty(),
-        "expected blank row before Before:, got {:?}",
+        "expected blank row before Before, got {:?}",
         rows[before_idx - 1]
     );
-    // Blank line between Before code block and After:
     assert!(
         after_idx >= before_code_idx + 3,
         "rows:\n{}",
@@ -622,17 +658,17 @@ fn summary_before_after_padding_and_clickable_pr_urls() {
     );
     assert!(
         rows[after_idx - 1].trim().is_empty(),
-        "expected blank row before After:, got {:?}",
+        "expected blank row before After, got {:?}",
         rows[after_idx - 1]
     );
-    // Code lines are indented further than Before:/After: labels
-    let before_col = rows[before_idx].find("Before:").unwrap();
+    // Code lines are indented cleanly under Before/After headers
+    let before_col = rows[before_idx].find("Before").unwrap();
     let before_code_col = rows[before_code_idx].find("pub composer_focused").unwrap();
     assert!(
         before_code_col > before_col,
         "Before code should be indented past label"
     );
-    let after_col = rows[after_idx].find("After:").unwrap();
+    let after_col = rows[after_idx].find("After").unwrap();
     let after_code_col = rows[after_code_idx].find("pub mode: InputMode").unwrap();
     assert!(
         after_code_col > after_col,

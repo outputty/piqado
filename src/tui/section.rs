@@ -7,7 +7,7 @@ use ratatui::Frame;
 use crate::board::{QuestionBoard, QuestionStatus};
 use crate::tui::app::{App, Focus};
 use crate::tui::markdown::render_markdown_with_width;
-use crate::tui::render_scrollable_body;
+use crate::tui::{push_blank_if_needed, render_scrollable_body};
 
 pub fn render_section_page(
     frame: &mut Frame,
@@ -56,18 +56,18 @@ pub fn render_section_page(
                 app.show_raw_mermaid,
                 md_width,
             ));
-            lines.push(Line::from(""));
+            push_blank_if_needed(&mut lines);
         }
     }
 
     lines.push(Line::from(Span::styled(
-        "Questions in section:",
+        "Questions",
         Style::default()
             .fg(Color::White)
             .add_modifier(Modifier::BOLD),
     )));
     for row in board.questions_in(section_name) {
-        let indent = "  ".repeat(row.depth + 1);
+        let indent = "  ".repeat(row.depth);
         let badge = match row.question.status {
             QuestionStatus::Open => "●",
             QuestionStatus::Final => "✓",
