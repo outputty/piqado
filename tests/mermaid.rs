@@ -85,9 +85,9 @@ fn renders_flowchart_and_sequence_diagram_and_toggles_raw_on_m_and_fallbacks_cle
     );
 
     // Vertical TD flowchart collapses stretched vertical connector runs to 1 line per gap
-    let vertical =
-        "flowchart TD\n  A[InputMode] --> B[TuiAction] --> C[Async RPC Task] --> D[mpsc AppEvent]";
-    let rendered_vert = render_mermaid_with_width(vertical, Some(60)).unwrap();
+    let vertical = "flowchart TD\n  A[Crossterm Key] --> B[InputMode] --> C[TuiAction] --> D[Async RPC Task] --> E[mpsc AppEvent]";
+    let rendered_vert = render_mermaid_with_width(vertical, Some(70)).unwrap();
+    let joined_vert = rendered_vert.join("\n");
     for pair in rendered_vert.windows(2) {
         let is_pipe = |s: &str| {
             s.chars().any(|c| c == '│' || c == '|')
@@ -95,8 +95,53 @@ fn renders_flowchart_and_sequence_diagram_and_toggles_raw_on_m_and_fallbacks_cle
         };
         assert!(
             !(is_pipe(&pair[0]) && pair[0] == pair[1]),
-            "consecutive duplicate vertical connector lines should be collapsed:\n{}",
-            rendered_vert.join("\n")
+            "consecutive duplicate vertical connector lines should be collapsed:\n{joined_vert}"
         );
     }
+    // Every standalone vertical pipe (`│`) and downward arrowhead (`▾`) must be on the exact same column
+    let mut arrow_cols = Vec::new();
+    for line in &rendered_vert {
+        if line.trim() == "│" {
+            arrow_cols.push(line.chars().position(|c| c == '│').unwrap());
+        } else if let Some(col) = line.chars().position(|c| c == '▾') {
+            arrow_cols.push(col);
+        }
+    }
+    assert!(
+        arrow_cols.len() >= 8 && arrow_cols.iter().all(|&c| c == arrow_cols[0]),
+        "all vertical arrows/arrowheads should align on one column, got {arrow_cols:?}:\n{joined_vert}"
+    );
+
+    // Wide horizontal flowchart at medium width (65) flips cleanly to straight vertical TD instead of
+    // wrapping labels into mismatched box heights with crooked `│─┐`/`│─┘` arrows.
+    let med = render_mermaid_with_width(wide, Some(65)).unwrap();
+    let joined_med = med.join("\n");
+    assert!(
+        !joined_med.contains("│─┐") && !joined_med.contains("│─┘"),
+        "expected straight arrows at width 65:\n{joined_med}"
+    );
+    let mut med_arrow_cols = Vec::new();
+    for line in &med {
+        if line.trim() == "│" {
+            med_arrow_cols.push(line.chars().position(|c| c == '│').unwrap());
+        } else if let Some(col) = line.chars().position(|c| c == '▾') {
+            med_arrow_cols.push(col);
+        }
+    }
+    assert!(
+        med_arrow_cols.len() >= 6 && med_arrow_cols.iter().all(|&c| c == med_arrow_cols[0]),
+        "all vertical arrows at width 65 should align on one column, got {med_arrow_cols:?}:\n{joined_med}"
+    );
+
+    // Wide horizontal flowchart at generous width (100) stays horizontal with straight arrows
+    let roomy = render_mermaid_with_width(wide, Some(100)).unwrap();
+    let joined_roomy = roomy.join("\n");
+    assert!(
+        !joined_roomy.contains("─┐│") && !joined_roomy.contains("─┘│"),
+        "expected straight horizontal arrows at width 100:\n{joined_roomy}"
+    );
+    assert!(
+        joined_roomy.contains("│ Diesel 2.4 ORM │────▸│"),
+        "expected straight horizontal arrow into cylinder at width 100:\n{joined_roomy}"
+    );
 }
