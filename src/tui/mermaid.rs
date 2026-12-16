@@ -199,7 +199,9 @@ fn pad_even_node_labels(line: &str) -> String {
                 continue;
             }
         }
-        let ch = line[i..].chars().next().unwrap();
+        let Some(ch) = line[i..].chars().next() else {
+            break;
+        };
         out.push(ch);
         i += ch.len_utf8();
     }

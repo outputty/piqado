@@ -1,3 +1,7 @@
+#![forbid(unsafe_code)]
+#![deny(clippy::wildcard_imports, clippy::await_holding_lock)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
 pub mod adapters;
 pub mod agents;
 pub mod board;
