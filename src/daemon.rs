@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::fs;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -12,6 +13,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures::stream::{self, Stream};
+use rmcp::service::{Peer, RoleServer};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::StreamableHttpService;
 use serde::{Deserialize, Serialize};
@@ -21,13 +23,17 @@ use tokio::sync::{broadcast, oneshot, Mutex};
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::StreamExt as _;
 
+use crate::agents::pi_rpc::{request_context_via_bridge, run_pi_rpc};
+use crate::agents::sampling::{peer_supports_sampling, request_sampling_reply};
+use crate::agents::{AgentError, SessionContext};
 use crate::board::{
     AnswerBy, AskInput, BoardError, MessageFrom, Question, QuestionStatus, Revision,
     ThreadMessage, TicketSummary,
 };
 use crate::mcp::PiqadoMcpServer;
 use crate::store::{
-    default_data_dir, random_hex, write_json_atomic, BoardRecord, BoardStore, StoreError,
+    default_data_dir, random_hex, workspace_key, write_json_atomic, BoardRecord, BoardStore,
+    StoreError,
 };
 
 pub const DEFAULT_PORT: u16 = 4190;
@@ -109,6 +115,8 @@ pub struct DaemonState {
     pub port: u16,
     lock: Arc<Mutex<()>>,
     events: broadcast::Sender<DaemonEvent>,
+    pending_context: Arc<Mutex<HashMap<String, oneshot::Sender<SessionContext>>>>,
+    sampling_peers: Arc<Mutex<HashMap<String, Peer<RoleServer>>>>,
 }
 
 impl DaemonState {
@@ -117,12 +125,87 @@ impl DaemonState {
         method: &str,
         params: serde_json::Value,
     ) -> Result<serde_json::Value, DaemonError> {
+        if method == "bridge.context_response" {
+            #[derive(Deserialize)]
+            struct P {
+                request_id: String,
+                session_context: SessionContext,
+            }
+            let p: P = serde_json::from_value(params)?;
+            let mut map = self.pending_context.lock().await;
+            if let Some(tx) = map.remove(&p.request_id) {
+                let _ = tx.send(p.session_context);
+                return Ok(serde_json::json!({ "ok": true }));
+            }
+            return Err(DaemonError::Rpc(format!(
+                "unknown context request_id: {}",
+                p.request_id
+            )));
+        }
         let _guard = self.lock.lock().await;
         dispatch_rpc(self, method, params)
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<DaemonEvent> {
         self.events.subscribe()
+    }
+
+    pub async fn register_sampling_peer(&self, workspace_dir: &Path, peer: Peer<RoleServer>) {
+        if let Ok((_, key)) = workspace_key(workspace_dir) {
+            self.sampling_peers.lock().await.insert(key, peer);
+        }
+    }
+
+    pub async fn sampling_peer(&self, workspace_dir: &Path) -> Option<Peer<RoleServer>> {
+        let (_, key) = workspace_key(workspace_dir).ok()?;
+        self.sampling_peers.lock().await.get(&key).cloned()
+    }
+
+    pub async fn register_context_request(
+        &self,
+        workspace_dir: &Path,
+    ) -> Result<oneshot::Receiver<SessionContext>, StoreError> {
+        let (_, key) = workspace_key(workspace_dir)?;
+        let request_id = random_hex(8)?;
+        let (tx, rx) = oneshot::channel();
+        self.pending_context
+            .lock()
+            .await
+            .insert(request_id.clone(), tx);
+        let _ = self.events.send(DaemonEvent {
+            kind: "context_request".to_string(),
+            workspace_key: Some(key),
+            board_id: None,
+            data: serde_json::json!({
+                "request_id": request_id,
+                "workspace_dir": workspace_dir,
+            }),
+        });
+        Ok(rx)
+    }
+
+    /// Gathers live context via MCP sampling (if a sampling-capable client is connected) or via
+    /// `pi-piqado` bridge `context_request` + `pi --mode rpc --no-session`.
+    pub async fn ask_agent(
+        &self,
+        workspace_dir: &Path,
+        prompt: &str,
+        context_timeout: Duration,
+        pi_bin: Option<&Path>,
+    ) -> Result<String, AgentError> {
+        if let Some(peer) = self.sampling_peer(workspace_dir).await {
+            if peer_supports_sampling(&peer) {
+                return request_sampling_reply(
+                    &peer,
+                    "You are a concise piqado question agent.",
+                    prompt,
+                    1024,
+                )
+                .await;
+            }
+        }
+        let ctx = request_context_via_bridge(self, workspace_dir, context_timeout).await?;
+        run_pi_rpc(self, workspace_dir, prompt, &ctx, pi_bin).await
     }
 }
 
@@ -253,8 +336,7 @@ async fn handle_rpc(
     Json(req): Json<RpcRequest>,
 ) -> Result<Json<RpcResponse>, StatusCode> {
     check_bearer(&headers, &state.token)?;
-    let _guard = state.lock.lock().await;
-    match dispatch_rpc(&state, &req.method, req.params) {
+    match state.rpc(&req.method, req.params).await {
         Ok(result) => Ok(Json(RpcResponse {
             ok: true,
             result: Some(result),
@@ -529,6 +611,29 @@ fn dispatch_rpc(
             emit_board_updated(state, &record, "choice_picked");
             Ok(serde_json::to_value(q)?)
         }
+        "board.offer_choices" => {
+            #[derive(Deserialize)]
+            struct P {
+                workspace_dir: PathBuf,
+                code: String,
+                text: String,
+                choices: Vec<String>,
+                #[serde(default)]
+                multiple: bool,
+            }
+            let p: P = serde_json::from_value(params)?;
+            let mut record = state.store.load_or_create(&p.workspace_dir)?;
+            let mut board = record.to_board();
+            let mut msg = ThreadMessage::new(MessageFrom::Agent, p.text);
+            msg.choices = Some(p.choices);
+            msg.multiple = Some(p.multiple);
+            board.add_message(&p.code, msg)?;
+            let q = board.get(&p.code)?.clone();
+            record.apply_board(&board);
+            state.store.save(&record)?;
+            emit_board_updated(state, &record, "choices_offered");
+            Ok(serde_json::to_value(q)?)
+        }
         "board.toggle_hide_answered" => {
             #[derive(Deserialize)]
             struct P {
@@ -600,6 +705,8 @@ pub async fn run_daemon(data_dir: Option<PathBuf>, port: u16) -> Result<(), Daem
         port: actual_port,
         lock: Arc::new(Mutex::new(())),
         events,
+        pending_context: Arc::new(Mutex::new(HashMap::new())),
+        sampling_peers: Arc::new(Mutex::new(HashMap::new())),
     });
 
     let serve_res = axum::serve(listener, app)
@@ -613,11 +720,11 @@ pub async fn run_daemon(data_dir: Option<PathBuf>, port: u16) -> Result<(), Daem
     Ok(())
 }
 
-/// Spawns the daemon in a background Tokio task (useful for fast, isolated integration tests).
-pub async fn spawn_daemon_task(
+/// Spawns the daemon in a background Tokio task and returns its `DaemonState` too.
+pub async fn spawn_daemon_task_with_state(
     data_dir: PathBuf,
     port: u16,
-) -> Result<(SocketAddr, String, oneshot::Sender<()>, tokio::task::JoinHandle<()>), DaemonError> {
+) -> Result<(SocketAddr, String, DaemonState, oneshot::Sender<()>, tokio::task::JoinHandle<()>), DaemonError> {
     let store = BoardStore::new(Some(data_dir))?;
     let token = ensure_token(store.data_dir())?;
     let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port))).await?;
@@ -637,14 +744,17 @@ pub async fn spawn_daemon_task(
     set_owner_only_perms(&state_file)?;
 
     let (events, _) = broadcast::channel(128);
-    let app = build_router(DaemonState {
+    let state = DaemonState {
         store,
         token: token.clone(),
         addr: addr_str,
         port: actual_port,
         lock: Arc::new(Mutex::new(())),
         events,
-    });
+        pending_context: Arc::new(Mutex::new(HashMap::new())),
+        sampling_peers: Arc::new(Mutex::new(HashMap::new())),
+    };
+    let app = build_router(state.clone());
 
     let (tx, rx) = oneshot::channel::<()>();
     let handle = tokio::spawn(async move {
@@ -656,7 +766,16 @@ pub async fn spawn_daemon_task(
         let _ = fs::remove_file(&state_file);
     });
 
-    Ok((local_addr, token, tx, handle))
+    Ok((local_addr, token, state, tx, handle))
+}
+
+/// Spawns the daemon in a background Tokio task (useful for fast, isolated integration tests).
+pub async fn spawn_daemon_task(
+    data_dir: PathBuf,
+    port: u16,
+) -> Result<(SocketAddr, String, oneshot::Sender<()>, tokio::task::JoinHandle<()>), DaemonError> {
+    let (addr, token, _state, tx, handle) = spawn_daemon_task_with_state(data_dir, port).await?;
+    Ok((addr, token, tx, handle))
 }
 
 #[derive(Debug, Clone)]
