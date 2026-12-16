@@ -34,11 +34,12 @@ pub fn render_question_page(
 
     // Pre-build Answers lines so we can size the Answers container accurately.
     let inner_w = area.width.saturating_sub(6) as usize;
+    let selected_indices = app.effective_selected(q);
     let mut answer_lines: Vec<Line<'static>> = Vec::new();
     let mut option_line_offsets: Vec<(usize, usize)> = Vec::new();
     for (idx, opt) in q.options.iter().enumerate() {
         let letter = char::from(b'A' + (idx as u8));
-        let selected = app.selected_for(&q.code).contains(&idx);
+        let selected = selected_indices.contains(&idx);
         let excluded = app.excluded_by(q, idx);
         let marker = if q.multiple {
             if selected {
@@ -107,20 +108,22 @@ pub fn render_question_page(
         }
     }
 
-    if !answer_lines.is_empty() {
-        answer_lines.push(Line::from(""));
+    if let Some(ref ans) = q.answer {
+        if selected_indices.is_empty() {
+            answer_lines.push(Line::from(Span::styled(
+                format!("  Answer: {ans}"),
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD),
+            )));
+        }
     }
-    let btn_line_offset = answer_lines.len();
-    let ans_label = match q.answer {
-        Some(ref a) => format!("[Answer]  [Undo]   Current: {a}"),
-        None => "[Answer]  [Undo]".to_string(),
-    };
-    answer_lines.push(Line::from(Span::styled(
-        ans_label,
-        Style::default()
-            .fg(Color::Yellow)
-            .add_modifier(Modifier::BOLD),
-    )));
+    if let Some(ref notes) = q.notes {
+        answer_lines.push(Line::from(Span::styled(
+            format!("  Notes: {notes}"),
+            Style::default().fg(Color::Gray),
+        )));
+    }
 
     // Panel layout inside main content column: Question on top, Answers (+ freeform field) below.
     let (question_area, answers_area) = if app.zoomed {
@@ -238,12 +241,6 @@ pub fn render_question_page(
                     .option_rows
                     .push((Rect::new(opts_area.x, y, opts_area.width, 1), opt_idx));
             }
-        }
-        let btn_rel = (btn_line_offset as isize) - (app.answers_scroll as isize);
-        if btn_rel >= 0 && (btn_rel as u16) < opts_area.height {
-            let btn_y = opts_area.y + btn_rel as u16;
-            app.layout.answer_button = Some(Rect::new(opts_area.x, btn_y, 8, 1));
-            app.layout.undo_button = Some(Rect::new(opts_area.x + 10, btn_y, 6, 1));
         }
 
         render_scrollable_lines(

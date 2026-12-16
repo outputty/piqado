@@ -97,7 +97,7 @@ pub fn render_action_log(frame: &mut Frame, area: Rect, app: &mut App, record: &
 
     if lines.is_empty() {
         lines.push(Line::from(Span::styled(
-            "No actions yet. Every change logs a checkpoint here.",
+            "No submissions yet. Press S to send plan or i to steer.",
             Style::default().fg(Color::DarkGray),
         )));
     }

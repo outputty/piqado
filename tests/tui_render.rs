@@ -124,8 +124,8 @@ fn renders_sidebar_question_section_summary_and_narrow_autocollapse() {
     assert!(txt.contains("Hide answered"));
     assert!(txt.contains("Export > Q1"));
     assert!(txt.contains("(excluded by A)"));
-    assert!(txt.contains("[Answer]"));
-    assert!(txt.contains("[Undo]"));
+    assert!(!txt.contains("[Answer]"));
+    assert!(!txt.contains("[Undo]"));
     assert!(txt.contains("Freeform answer"));
     assert!(txt.contains("Action Log"));
     assert!(txt.contains("Send Plan (S)"));
@@ -136,7 +136,7 @@ fn renders_sidebar_question_section_summary_and_narrow_autocollapse() {
     assert!(wide_log.x >= wide_ans.x + wide_ans.width);
     assert!(app.layout.discussion_window_area.is_none());
 
-    // Pressing `i` opens the distinct Discussion window showing round choices; `Esc` closes it
+    // Pressing `i` opens the distinct Discussion window with dimmed backdrop; `Esc` closes it
     app.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
     assert!(app.discussion_open);
     term.draw(|f| render(f, &mut app)).unwrap();
@@ -145,6 +145,10 @@ fn renders_sidebar_question_section_summary_and_narrow_autocollapse() {
     assert!(txt_disc.contains("Discussion"));
     assert!(txt_disc.contains("[Comma]"));
     assert!(txt_disc.contains("[Tab]"));
+    // Background cell outside modal is dimmed
+    assert!(term.backend().buffer()[(0, 0)]
+        .modifier
+        .contains(ratatui::style::Modifier::DIM));
     app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
     assert!(!app.discussion_open);
 
