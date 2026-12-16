@@ -1,5 +1,5 @@
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::model::CallToolResult;
+use rmcp::model::{CallToolResult, ContentBlock, ProgressNotificationParam, Resource};
 use rmcp::service::RequestContext;
 use rmcp::{tool, tool_router, ErrorData as McpError, RoleServer};
 use schemars::JsonSchema;
@@ -7,6 +7,21 @@ use serde::Deserialize;
 
 use crate::board::{AnswerBy, AskInput, QuestionOption, Revision, TicketSummary, WaitsFor};
 use crate::mcp::PiqadoMcpServer;
+
+fn structured_with_links(
+    text: String,
+    structured: serde_json::Value,
+    links: Vec<Resource>,
+) -> CallToolResult {
+    let mut res = CallToolResult::structured(structured);
+    let mut blocks = Vec::with_capacity(1 + links.len());
+    blocks.push(ContentBlock::text(text));
+    for link in links {
+        blocks.push(ContentBlock::resource_link(link));
+    }
+    res.content = blocks;
+    res
+}
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct OptionParam {
@@ -74,6 +89,8 @@ pub struct AskParams {
     pub exclusive: Option<Vec<Vec<String>>>,
     #[serde(default)]
     pub workspace: Option<String>,
+    #[serde(default)]
+    pub task_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -181,6 +198,28 @@ pub struct ListQuestionsParams {
     pub workspace: Option<String>,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SessionAttachParams {
+    pub project_id: String,
+    pub session_id: String,
+    #[serde(default)]
+    pub project_name: Option<String>,
+    #[serde(default)]
+    pub repo_root: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct TaskActivateParams {
+    pub session_id: String,
+    pub task_id: String,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+}
+
 #[tool_router(vis = "pub(crate)")]
 impl PiqadoMcpServer {
     #[tool(
@@ -227,19 +266,81 @@ impl PiqadoMcpServer {
             .await?;
 
         let code = created["code"].as_str().unwrap_or("Q1").to_string();
+        let mcp_task_id = params
+            .task_id
+            .clone()
+            .unwrap_or_else(|| format!("ask-{code}-{}", uuid::Uuid::new_v4().simple()));
 
         if !blocking {
-            return Ok(CallToolResult::success(vec![rmcp::model::ContentBlock::text(
-                format!(
-                    "{code} asked. Keep working; its answer arrives once it and its follow-ups are answered."
-                ),
-            )]));
+            let text = format!(
+                "{code} asked. Keep working; its answer arrives once it and its follow-ups are answered."
+            );
+            let structured = serde_json::json!({
+                "code": code,
+                "blocking": false,
+                "status": "open",
+            });
+            let links = vec![Resource::new(
+                format!("piqado://tasks/{mcp_task_id}/questions"),
+                format!("Question {code}"),
+            )
+            .with_mime_type("application/json")];
+            return Ok(structured_with_links(text, structured, links));
         }
 
-        let ready = self
-            .backend
-            .wait_for_tree_ready(&workspace_dir, &code)
-            .await?;
+        let cancel_notify = self.task_tracker.start(
+            mcp_task_id.clone(),
+            format!("Waiting for user answer to {code}"),
+            Some(context.id.to_string()),
+        );
+
+        let progress_token = context.meta.get_progress_token();
+        if let Some(ref token) = progress_token {
+            let _ = context
+                .peer
+                .notify_progress(
+                    ProgressNotificationParam::new(token.clone(), 0.0)
+                        .with_total(1.0)
+                        .with_message(format!("Waiting for user answer to {code}")),
+                )
+                .await;
+        }
+
+        let ready = tokio::select! {
+            res = self.backend.wait_for_tree_ready(&workspace_dir, &code) => match res {
+                Ok(ready) => ready,
+                Err(err) => {
+                    self.task_tracker.fail(&mcp_task_id, err.message.to_string());
+                    return Err(err);
+                }
+            },
+            _ = context.ct.cancelled() => {
+                self.task_tracker
+                    .mark_cancelled(&mcp_task_id, "cancelled by client notification");
+                return Err(McpError::internal_error(
+                    format!("blocking ask {code} cancelled"),
+                    None,
+                ));
+            }
+            _ = cancel_notify.notified() => {
+                return Err(McpError::internal_error(
+                    format!("blocking ask {code} cancelled via tasks/cancel"),
+                    None,
+                ));
+            }
+        };
+
+        if let Some(ref token) = progress_token {
+            let _ = context
+                .peer
+                .notify_progress(
+                    ProgressNotificationParam::new(token.clone(), 1.0)
+                        .with_total(1.0)
+                        .with_message(format!("Received final answer for {code}")),
+                )
+                .await;
+        }
+
         let primary = ready
             .iter()
             .find(|q| q.code == code)
@@ -251,11 +352,26 @@ impl PiqadoMcpServer {
             .collect::<Vec<_>>()
             .join("\n");
 
-        Ok(CallToolResult::success(vec![
-            rmcp::model::ContentBlock::text(format!(
-                "Final answer to {code}: {primary}\n{summary}"
-            )),
-        ]))
+        let structured = serde_json::json!({
+            "code": code,
+            "task_id": mcp_task_id,
+            "blocking": true,
+            "answer": primary,
+            "ready": ready,
+        });
+        if let Some(obj) = structured.as_object() {
+            self.task_tracker
+                .complete(&mcp_task_id, obj.clone(), format!("Answered {code}"));
+        }
+
+        let text = format!("Final answer to {code}: {primary}\n{summary}");
+        let links = vec![Resource::new(
+            format!("piqado://tasks/{mcp_task_id}/questions"),
+            format!("Answers for {code}"),
+        )
+        .with_mime_type("application/json")];
+
+        Ok(structured_with_links(text, structured, links))
     }
 
     #[tool(
@@ -456,5 +572,121 @@ impl PiqadoMcpServer {
                 serde_json::to_string_pretty(&questions).unwrap_or_default(),
             ),
         ]))
+    }
+
+    #[tool(
+        description = "Attach a live agent session to a v2 project (upserting the project if needed) and return structured session metadata with resource links."
+    )]
+    pub async fn session_attach(
+        &self,
+        Parameters(params): Parameters<SessionAttachParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let proj_name = params
+            .project_name
+            .unwrap_or_else(|| params.project_id.clone());
+        let project = self
+            .backend
+            .v2_rpc(
+                "project.upsert",
+                serde_json::json!({
+                    "id": params.project_id,
+                    "name": proj_name,
+                    "repo_root": params.repo_root,
+                }),
+            )
+            .await?;
+        let session = self
+            .backend
+            .v2_rpc(
+                "session.attach",
+                serde_json::json!({
+                    "project_id": params.project_id,
+                    "session_id": params.session_id,
+                    "name": params.name,
+                }),
+            )
+            .await?;
+
+        let structured = serde_json::json!({
+            "project": project,
+            "session": session,
+        });
+        let text = serde_json::to_string_pretty(&structured).unwrap_or_default();
+        let links = vec![
+            Resource::new(
+                format!("piqado://projects/{}", params.project_id),
+                format!("Project {}", params.project_id),
+            )
+            .with_mime_type("application/json"),
+            Resource::new(
+                format!("piqado://sessions/{}", params.session_id),
+                format!("Session {}", params.session_id),
+            )
+            .with_mime_type("application/json"),
+        ];
+        Ok(structured_with_links(text, structured, links))
+    }
+
+    #[tool(
+        description = "Activate a task on a live v2 session (creating the task if project_id and title are supplied) and return structured state with resource links."
+    )]
+    pub async fn task_activate(
+        &self,
+        Parameters(params): Parameters<TaskActivateParams>,
+    ) -> Result<CallToolResult, McpError> {
+        if let (Some(project_id), Some(title)) =
+            (params.project_id.as_deref(), params.title.as_deref())
+        {
+            if let Err(err) = self
+                .backend
+                .v2_rpc(
+                    "task.create",
+                    serde_json::json!({
+                        "project_id": project_id,
+                        "task_id": params.task_id,
+                        "title": title,
+                    }),
+                )
+                .await
+            {
+                if !err.message.contains("already exists") {
+                    return Err(err);
+                }
+            }
+        }
+
+        let session = self
+            .backend
+            .v2_rpc(
+                "session.set_active_task",
+                serde_json::json!({
+                    "session_id": params.session_id,
+                    "task_id": params.task_id,
+                }),
+            )
+            .await?;
+        let task = self
+            .backend
+            .v2_rpc("task.get", serde_json::json!({ "task_id": params.task_id }))
+            .await?;
+
+        let structured = serde_json::json!({
+            "session": session,
+            "task": task,
+        });
+        let text = serde_json::to_string_pretty(&structured).unwrap_or_default();
+        let links = vec![
+            Resource::new(
+                format!("piqado://tasks/{}/questions", params.task_id),
+                format!("Task {} Questions", params.task_id),
+            )
+            .with_mime_type("application/json"),
+            Resource::new(
+                format!("piqado://tasks/{}/todos", params.task_id),
+                format!("Task {} Todos", params.task_id),
+            )
+            .with_mime_type("application/json"),
+        ];
+        Ok(structured_with_links(text, structured, links))
     }
 }

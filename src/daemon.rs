@@ -115,6 +115,9 @@ pub struct DaemonState {
     pub token: String,
     pub addr: String,
     pub port: u16,
+    pub v2_services: Option<crate::services::ServiceRegistry>,
+    pub v2_bus: Option<Arc<crate::adapters::events::BroadcastEventBus>>,
+    pub mcp_tasks: crate::mcp::McpTaskTracker,
     lock: Arc<Mutex<()>>,
     events: broadcast::Sender<DaemonEvent>,
     pending_context: Arc<Mutex<HashMap<String, oneshot::Sender<SessionContext>>>>,
@@ -461,6 +464,26 @@ fn set_owner_only_perms(_path: &Path) -> Result<(), std::io::Error> {
     Ok(())
 }
 
+fn init_v2_services(
+    store: &BoardStore,
+) -> (
+    Option<crate::services::ServiceRegistry>,
+    Option<Arc<crate::adapters::events::BroadcastEventBus>>,
+) {
+    match crate::adapters::storage::SqliteStore::open(store.db_path()) {
+        Ok(v2_store) => {
+            let v2_bus = Arc::new(crate::adapters::events::BroadcastEventBus::default());
+            let v2_services =
+                crate::services::ServiceRegistry::new(Arc::new(v2_store), v2_bus.clone());
+            (Some(v2_services), Some(v2_bus))
+        }
+        Err(err) => {
+            eprintln!("piqado: failed to open v2 SqliteStore: {err}");
+            (None, None)
+        }
+    }
+}
+
 fn build_router(state: DaemonState) -> Router {
     let mcp_state = state.clone();
     let mcp_service = StreamableHttpService::new(
@@ -476,18 +499,10 @@ fn build_router(state: DaemonState) -> Router {
         .nest_service("/mcp", mcp_service)
         .with_state(state.clone());
 
-    match crate::adapters::storage::SqliteStore::open(state.store.db_path()) {
-        Ok(v2_store) => {
-            let v2_bus = Arc::new(crate::adapters::events::BroadcastEventBus::default());
-            let v2_services =
-                crate::services::ServiceRegistry::new(Arc::new(v2_store), v2_bus.clone());
-            let v2_router =
-                crate::adapters::http::router_with_auth(v2_services, v2_bus, state.token.clone());
-            router = router.nest("/v2", v2_router);
-        }
-        Err(err) => {
-            eprintln!("piqado: failed to open v2 SqliteStore: {err}");
-        }
+    if let (Some(v2_services), Some(v2_bus)) = (state.v2_services.clone(), state.v2_bus.clone()) {
+        let v2_router =
+            crate::adapters::http::router_with_auth(v2_services, v2_bus, state.token.clone());
+        router = router.nest("/v2", v2_router);
     }
 
     router
@@ -1192,11 +1207,15 @@ pub async fn run_daemon(data_dir: Option<PathBuf>, port: u16) -> Result<(), Daem
     set_owner_only_perms(&state_file)?;
 
     let (events, _) = broadcast::channel(128);
+    let (v2_services, v2_bus) = init_v2_services(&store);
     let app = build_router(DaemonState {
         store: store.clone(),
         token,
         addr: addr_str,
         port: actual_port,
+        v2_services,
+        v2_bus,
+        mcp_tasks: crate::mcp::McpTaskTracker::default(),
         lock: Arc::new(Mutex::new(())),
         events,
         pending_context: Arc::new(Mutex::new(HashMap::new())),
@@ -1248,11 +1267,15 @@ pub async fn spawn_daemon_task_with_state(
     set_owner_only_perms(&state_file)?;
 
     let (events, _) = broadcast::channel(128);
+    let (v2_services, v2_bus) = init_v2_services(&store);
     let state = DaemonState {
         store,
         token: token.clone(),
         addr: addr_str,
         port: actual_port,
+        v2_services,
+        v2_bus,
+        mcp_tasks: crate::mcp::McpTaskTracker::default(),
         lock: Arc::new(Mutex::new(())),
         events,
         pending_context: Arc::new(Mutex::new(HashMap::new())),
