@@ -67,4 +67,20 @@ fn renders_flowchart_and_sequence_diagram_and_toggles_raw_on_m_and_fallbacks_cle
     let joined_fitted = fitted.join("\n");
     assert!(joined_fitted.contains("Axum Daemon"));
     assert!(joined_fitted.contains("piqado.db WAL"));
+
+    // Vertical TD flowchart collapses stretched vertical connector runs to 1 line per gap
+    let vertical =
+        "flowchart TD\n  A[InputMode] --> B[TuiAction] --> C[Async RPC Task] --> D[mpsc AppEvent]";
+    let rendered_vert = render_mermaid_with_width(vertical, Some(60)).unwrap();
+    for pair in rendered_vert.windows(2) {
+        let is_pipe = |s: &str| {
+            s.chars().any(|c| c == '│' || c == '|')
+                && s.chars().all(|c| c == ' ' || c == '│' || c == '|')
+        };
+        assert!(
+            !(is_pipe(&pair[0]) && pair[0] == pair[1]),
+            "consecutive duplicate vertical connector lines should be collapsed:\n{}",
+            rendered_vert.join("\n")
+        );
+    }
 }
