@@ -1,0 +1,3 @@
+DROP TABLE IF EXISTS questions;
+DROP TABLE IF EXISTS sections;
+DROP TABLE IF EXISTS boards;
