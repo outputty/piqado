@@ -228,18 +228,48 @@ pub fn render_question_page(
         let ans_inner = answers_block.inner(a_area);
         frame.render_widget(answers_block, a_area);
 
-        let a_chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Min(1),
-                Constraint::Length(1),
-                Constraint::Length(input_h),
-            ])
-            .split(ans_inner);
-
-        let opts_area = a_chunks[0];
-        let freeform_area = a_chunks[2];
+        let (opts_area, freeform_area) = if ans_inner.height > input_h + 2 {
+            let a_chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Min(1),
+                    Constraint::Length(1),
+                    Constraint::Length(input_h),
+                ])
+                .split(ans_inner);
+            (a_chunks[0], a_chunks[2])
+        } else {
+            let capped_input_h = input_h.min(ans_inner.height.saturating_sub(1));
+            let a_chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Min(1), Constraint::Length(capped_input_h)])
+                .split(ans_inner);
+            (a_chunks[0], a_chunks[1])
+        };
         app.layout.answer_composer_area = Some(freeform_area);
+
+        if app.answers_follow_focus && opts_area.height > 0 {
+            if let Some(&(target_row, _)) = option_line_offsets
+                .iter()
+                .find(|&&(_, idx)| idx == app.focused_option)
+            {
+                let target = target_row as u16;
+                if target < app.answers_scroll {
+                    app.answers_scroll = target;
+                } else if target >= app.answers_scroll.saturating_add(opts_area.height) {
+                    app.answers_scroll = target.saturating_sub(opts_area.height.saturating_sub(1));
+                }
+            }
+            app.answers_follow_focus = false;
+        }
+
+        render_scrollable_lines(
+            frame,
+            opts_area,
+            &mut app.answers_scroll,
+            &mut app.answers_scroll_max,
+            answer_lines,
+        );
 
         for (offset, opt_idx) in option_line_offsets {
             let rel = (offset as isize) - (app.answers_scroll as isize);
@@ -250,14 +280,6 @@ pub fn render_question_page(
                     .push((Rect::new(opts_area.x, y, opts_area.width, 1), opt_idx));
             }
         }
-
-        render_scrollable_lines(
-            frame,
-            opts_area,
-            &mut app.answers_scroll,
-            &mut app.answers_scroll_max,
-            answer_lines,
-        );
 
         let composing_answer = !app.discussion_open
             && !app.answers_modal_open

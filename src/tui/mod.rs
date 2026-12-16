@@ -9,7 +9,7 @@ pub mod sidebar;
 pub mod summary;
 
 use std::io::{self, Write as _};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -25,7 +25,8 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Block, Borders, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap,
+    Block, Borders, Clear, Padding, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
+    Wrap,
 };
 use ratatui::Frame;
 use tokio::sync::mpsc;
@@ -33,7 +34,7 @@ use tokio::sync::mpsc;
 use crate::board::AnswerBy;
 use crate::daemon::{ensure_daemon, DaemonClient};
 use crate::store::BoardRecord;
-use crate::tui::action_log::render_action_log;
+use crate::tui::action_log::{render_action_log, render_revert_modal};
 use crate::tui::app::{normalize_points, ActivePage, App, Focus, ResizeHandle, TuiAction};
 use crate::tui::discussion::render_discussion_window;
 use crate::tui::question::{render_answers_modal, render_question_page};
@@ -71,8 +72,13 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     app.layout.action_log_area = None;
     app.layout.discussion_window_area = None;
     app.layout.answers_modal_area = None;
+    app.layout.project_picker_area = None;
+    app.layout.revert_modal_area = None;
+    app.layout.revert_confirm_button = None;
+    app.layout.revert_cancel_button = None;
     app.layout.answers_modal_option_rows.clear();
     app.layout.answers_modal_composer_area = None;
+    app.layout.project_picker_rows.clear();
     app.layout.composer_area = None;
     app.layout.answer_composer_area = None;
     app.layout.resize_handles.clear();
@@ -189,7 +195,13 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         highlight_resize_handle(frame, app, handle);
     }
 
-    if app.discussion_open {
+    if let Some(seq) = app.revert_modal_seq {
+        dim_backdrop(frame);
+        render_revert_modal(frame, full, app, &record, seq);
+    } else if app.project_picker_open {
+        dim_backdrop(frame);
+        render_project_picker(frame, full, app);
+    } else if app.discussion_open {
         dim_backdrop(frame);
         render_discussion_window(frame, full, app, &board);
     } else if app.answers_modal_open {
@@ -281,6 +293,7 @@ fn capture_and_highlight(frame: &mut Frame, app: &mut App) {
 }
 
 fn render_workspace_header(frame: &mut Frame, area: Rect, app: &mut App) {
+    app.layout.project_pill_rect = None;
     app.layout.workspace_tabs.clear();
     app.layout.send_plan_button = None;
 
@@ -294,54 +307,35 @@ fn render_workspace_header(frame: &mut Frame, area: Rect, app: &mut App) {
     spans.push(Span::styled(" │ ", Style::default().fg(Color::DarkGray)));
 
     let mut x = area.x.saturating_add(11);
-    for (idx, b) in app.boards.iter().enumerate() {
-        let name = Path::new(&b.workspace_dir)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(&b.workspace_key);
-        let open_cnt = b
-            .questions
-            .iter()
-            .filter(|q| q.status == crate::board::QuestionStatus::Open)
-            .count();
-        let label = if open_cnt > 0 {
-            format!(" {name} ({open_cnt}) ")
-        } else {
-            format!(" {name} ")
-        };
-        let w = label.chars().count() as u16;
-        if x + w <= area.x + area.width {
-            app.layout
-                .workspace_tabs
-                .push((Rect::new(x, area.y, w, 1), idx));
-        }
-        x = x.saturating_add(w + 1);
-
-        let style = if idx == app.active_workspace_idx {
-            Style::default()
-                .fg(Color::Black)
-                .bg(Color::Cyan)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(Color::Gray)
-        };
-        spans.push(Span::styled(label, style));
-        spans.push(Span::raw(" "));
-    }
     if app.boards.is_empty() {
         spans.push(Span::styled(
-            "No active workspaces",
+            "No active projects",
             Style::default().fg(Color::DarkGray),
         ));
-    } else if let Some(b) = app.current_board() {
+        frame.render_widget(Paragraph::new(Line::from(spans)), area);
+        return;
+    }
+
+    let groups = app.projects();
+    let active_proj_name = app
+        .current_board()
+        .map(BoardRecord::project_name)
+        .unwrap_or_default();
+    let other_projects = groups.len().saturating_sub(1);
+    let active_group = groups
+        .iter()
+        .find(|g| g.name == active_proj_name)
+        .or_else(|| groups.first());
+
+    // Right-side Send Plan button width reservation
+    let send_btn = app.current_board().map(|b| {
         let dirty = b.has_unsent_changes();
-        let btn_label = if dirty {
+        let label = if dirty {
             " ● Send Plan (S) "
         } else {
             " ✓ Plan Sent (S) "
         };
-        let btn_w = btn_label.chars().count() as u16;
-        let btn_style = if dirty {
+        let style = if dirty {
             Style::default()
                 .fg(Color::Black)
                 .bg(Color::Green)
@@ -349,8 +343,77 @@ fn render_workspace_header(frame: &mut Frame, area: Rect, app: &mut App) {
         } else {
             Style::default().fg(Color::Black).bg(Color::DarkGray)
         };
+        (label, label.chars().count() as u16, style)
+    });
+    let right_reserved = send_btn.map(|(_, w, _)| w + 1).unwrap_or(0);
+    let max_left_x = area.x + area.width.saturating_sub(right_reserved);
+
+    if let Some(group) = active_group {
+        let proj_label = match (group.open_count > 0, other_projects > 0) {
+            (true, true) => format!(
+                " ▾ {} ({}) [+{}] ",
+                group.name, group.open_count, other_projects
+            ),
+            (true, false) => format!(" ▾ {} ({}) ", group.name, group.open_count),
+            (false, true) => format!(" ▾ {} [+{}] ", group.name, other_projects),
+            (false, false) => format!(" ▾ {} ", group.name),
+        };
+        let pw = proj_label.chars().count() as u16;
+        if x + pw <= max_left_x {
+            app.layout.project_pill_rect = Some(Rect::new(x, area.y, pw, 1));
+            x = x.saturating_add(pw);
+            spans.push(Span::styled(
+                proj_label,
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Magenta)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            spans.push(Span::styled(" │ ", Style::default().fg(Color::DarkGray)));
+            x = x.saturating_add(3);
+        }
+
+        let mut hidden_ws = 0usize;
+        for ws in &group.workspaces {
+            let ws_label = if ws.open_count > 0 {
+                format!(" {} ({}) ", ws.name, ws.open_count)
+            } else {
+                format!(" {} ", ws.name)
+            };
+            let w = ws_label.chars().count() as u16;
+            if x + w + 1 > max_left_x {
+                hidden_ws += 1;
+                continue;
+            }
+            app.layout
+                .workspace_tabs
+                .push((Rect::new(x, area.y, w, 1), ws.board_idx));
+            x = x.saturating_add(w + 1);
+
+            let style = if ws.board_idx == app.active_workspace_idx {
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::Gray)
+            };
+            spans.push(Span::styled(ws_label, style));
+            spans.push(Span::raw(" "));
+        }
+        if hidden_ws > 0 {
+            let more = format!("+{hidden_ws}");
+            let mw = more.chars().count() as u16;
+            if x + mw <= max_left_x {
+                spans.push(Span::styled(more, Style::default().fg(Color::DarkGray)));
+                x = x.saturating_add(mw);
+            }
+        }
+    }
+
+    if let Some((btn_label, btn_w, btn_style)) = send_btn {
         let used = x.saturating_sub(area.x);
-        if area.width > used + btn_w + 1 {
+        if area.width > used + btn_w {
             let pad = (area.width - used - btn_w) as usize;
             spans.push(Span::raw(" ".repeat(pad)));
             let btn_x = area.x + area.width - btn_w;
@@ -361,8 +424,175 @@ fn render_workspace_header(frame: &mut Frame, area: Rect, app: &mut App) {
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
+fn render_project_picker(frame: &mut Frame, full: Rect, app: &mut App) {
+    app.layout.project_picker_area = None;
+    app.layout.project_picker_rows.clear();
+
+    let win = centered_rect(72, 72, full);
+    app.layout.project_picker_area = Some(win);
+    frame.render_widget(Clear, win);
+
+    let block = Block::default()
+        .title(Line::from(Span::styled(
+            " Projects & Workspaces  [Type to filter • ↑↓ move • Enter select • Esc close] ",
+            Style::default()
+                .fg(Color::Magenta)
+                .add_modifier(Modifier::BOLD),
+        )))
+        .borders(Borders::ALL)
+        .padding(Padding::new(1, 1, 1, 0))
+        .border_style(Style::default().fg(Color::Magenta));
+    let inner = block.inner(win);
+    frame.render_widget(block, win);
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Length(1),
+            Constraint::Min(3),
+        ])
+        .split(inner);
+
+    let filter_area = chunks[0];
+    let list_area = chunks[2];
+
+    let filter_line = if app.project_picker_query.is_empty() {
+        Line::from(vec![
+            Span::styled("Filter: ", Style::default().fg(Color::Magenta)),
+            Span::styled(
+                "Type project or workspace name...",
+                Style::default().fg(Color::DarkGray),
+            ),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled("Filter: ", Style::default().fg(Color::Magenta)),
+            Span::styled(
+                format!("{}█", app.project_picker_query),
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ])
+    };
+    frame.render_widget(
+        Paragraph::new(filter_line).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::DarkGray)),
+        ),
+        filter_area,
+    );
+
+    let groups = app.filtered_projects();
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut row_hits: Vec<(usize, usize)> = Vec::new();
+    let mut selectable_idx = 0usize;
+    let mut selected_line_idx = 0usize;
+
+    for group in &groups {
+        let proj_badge = if group.open_count > 0 {
+            format!(" ({} open)", group.open_count)
+        } else {
+            String::new()
+        };
+        if let Some(first_ws) = group.workspaces.first() {
+            row_hits.push((lines.len(), first_ws.board_idx));
+        }
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("▾ {}", group.name),
+                Style::default()
+                    .fg(Color::Magenta)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(proj_badge, Style::default().fg(Color::DarkGray)),
+        ]));
+
+        for ws in &group.workspaces {
+            let is_selected = selectable_idx == app.project_picker_selected;
+            let is_active = ws.board_idx == app.active_workspace_idx;
+            if is_selected {
+                selected_line_idx = lines.len();
+            }
+            let cursor = if is_selected { "▸" } else { " " };
+            let active_dot = if is_active { "●" } else { " " };
+            let open_tag = if ws.open_count > 0 {
+                format!(" ({} open)", ws.open_count)
+            } else {
+                String::new()
+            };
+            let style = if is_selected {
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD)
+            } else if is_active {
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::White)
+            };
+            row_hits.push((lines.len(), ws.board_idx));
+            lines.push(Line::from(vec![
+                Span::styled(format!("  {cursor} {active_dot} {}", ws.name), style),
+                Span::styled(open_tag, Style::default().fg(Color::DarkGray)),
+            ]));
+            selectable_idx += 1;
+        }
+        lines.push(Line::from(""));
+    }
+
+    if lines.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "No matching projects or workspaces.",
+            Style::default().fg(Color::DarkGray),
+        )));
+    } else {
+        let target = selected_line_idx as u16;
+        let view_h = list_area.height;
+        if target < app.project_picker_scroll {
+            app.project_picker_scroll = target;
+        } else if target >= app.project_picker_scroll.saturating_add(view_h) {
+            app.project_picker_scroll = target.saturating_sub(view_h.saturating_sub(1));
+        }
+    }
+
+    render_scrollable_lines(
+        frame,
+        list_area,
+        &mut app.project_picker_scroll,
+        &mut app.project_picker_scroll_max,
+        lines,
+    );
+
+    let scroll = app.project_picker_scroll as usize;
+    for (line_idx, board_idx) in row_hits {
+        if line_idx >= scroll {
+            let rel_y = (line_idx - scroll) as u16;
+            if rel_y < list_area.height {
+                app.layout.project_picker_rows.push((
+                    Rect::new(list_area.x, list_area.y + rel_y, list_area.width, 1),
+                    board_idx,
+                ));
+            }
+        }
+    }
+}
+
 fn render_toolbar(frame: &mut Frame, area: Rect, app: &App) {
-    let (badge, tips) = if app.discussion_open {
+    let (badge, tips) = if app.revert_modal_seq.is_some() {
+        (
+            " REVERT ",
+            " Enter/y confirm revert • ↑↓/jk scroll diff • Esc/n cancel",
+        )
+    } else if app.project_picker_open {
+        (
+            " PROJECTS ",
+            " Type to filter • ↑↓/Tab move • Enter select • Esc close",
+        )
+    } else if app.discussion_open {
         (
             " DISCUSSION ",
             " Enter send • Shift+Enter newline • Drop image • Ctrl+x clear images • Shift+↑↓ scroll • Esc close",
@@ -395,10 +625,15 @@ fn render_toolbar(frame: &mut Frame, area: Rect, app: &App) {
     } else {
         (
             " NORMAL ",
-            " ↑↓ move • Space/Enter select • n freeform • e details • S send plan • i discussion • y/drag copy • Tab panel • z zoom • q quit",
+            " ↑↓ move • Space/Enter select • n freeform • e details • p projects • w workspace • S send plan • i discussion • q quit",
         )
     };
-    let badge_style = if app.discussion_open || app.is_composing() {
+    let badge_style = if app.revert_modal_seq.is_some() || app.project_picker_open {
+        Style::default()
+            .fg(Color::Black)
+            .bg(Color::Magenta)
+            .add_modifier(Modifier::BOLD)
+    } else if app.discussion_open || app.is_composing() {
         Style::default()
             .fg(Color::Black)
             .bg(Color::Yellow)

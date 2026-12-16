@@ -104,6 +104,20 @@ pub struct TextSelection {
     pub bounds: Rect,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceEntry {
+    pub board_idx: usize,
+    pub name: String,
+    pub open_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectGroup {
+    pub name: String,
+    pub open_count: usize,
+    pub workspaces: Vec<WorkspaceEntry>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResizeHandle {
     Sidebar,
@@ -123,8 +137,14 @@ pub struct LayoutAreas {
     pub action_log_area: Option<Rect>,
     pub discussion_window_area: Option<Rect>,
     pub answers_modal_area: Option<Rect>,
+    pub project_picker_area: Option<Rect>,
+    pub revert_modal_area: Option<Rect>,
+    pub revert_confirm_button: Option<Rect>,
+    pub revert_cancel_button: Option<Rect>,
     pub resize_handles: Vec<(Rect, ResizeHandle)>,
+    pub project_pill_rect: Option<Rect>,
     pub workspace_tabs: Vec<(Rect, usize)>,
+    pub project_picker_rows: Vec<(Rect, usize)>,
     pub send_plan_button: Option<Rect>,
     pub hide_answered_rect: Option<Rect>,
     pub archive_rect: Option<Rect>,
@@ -152,6 +172,14 @@ pub struct App {
     pub discussion_open: bool,
     pub answers_modal_open: bool,
     pub answers_modal_follow_focus: bool,
+    pub project_picker_open: bool,
+    pub project_picker_query: String,
+    pub project_picker_selected: usize,
+    pub project_picker_scroll: u16,
+    pub project_picker_scroll_max: u16,
+    pub revert_modal_seq: Option<i32>,
+    pub revert_modal_scroll: u16,
+    pub revert_modal_scroll_max: u16,
     pub focused_option: usize,
     pub selected_checkpoint: usize,
     pub mode: InputMode,
@@ -166,6 +194,7 @@ pub struct App {
     pub scroll_max: u16,
     pub answers_scroll: u16,
     pub answers_scroll_max: u16,
+    pub answers_follow_focus: bool,
     pub answers_modal_scroll: u16,
     pub answers_modal_scroll_max: u16,
     pub discussion_scroll: u16,
@@ -210,6 +239,14 @@ impl App {
             discussion_open: false,
             answers_modal_open: false,
             answers_modal_follow_focus: false,
+            project_picker_open: false,
+            project_picker_query: String::new(),
+            project_picker_selected: 0,
+            project_picker_scroll: 0,
+            project_picker_scroll_max: 0,
+            revert_modal_seq: None,
+            revert_modal_scroll: 0,
+            revert_modal_scroll_max: 0,
             focused_option: 0,
             selected_checkpoint,
             mode: InputMode::Browse,
@@ -224,6 +261,7 @@ impl App {
             scroll_max: 0,
             answers_scroll: 0,
             answers_scroll_max: 0,
+            answers_follow_focus: false,
             answers_modal_scroll: 0,
             answers_modal_scroll_max: 0,
             discussion_scroll: 0,
@@ -287,6 +325,7 @@ impl App {
     pub fn open_answers_modal(&mut self) {
         if matches!(self.active_page, ActivePage::Question(_)) {
             self.discussion_open = false;
+            self.project_picker_open = false;
             self.answers_modal_open = true;
             self.answers_modal_scroll = 0;
             self.answers_modal_follow_focus = true;
@@ -300,6 +339,188 @@ impl App {
         self.mode = InputMode::Browse;
     }
 
+    pub fn open_revert_modal(&mut self) {
+        let seq = self
+            .current_board()
+            .and_then(|b| b.checkpoints.get(self.selected_checkpoint))
+            .map(|cp| cp.seq);
+        if let Some(seq) = seq {
+            self.discussion_open = false;
+            self.answers_modal_open = false;
+            self.project_picker_open = false;
+            self.revert_modal_seq = Some(seq);
+            self.revert_modal_scroll = 0;
+            self.mode = InputMode::Browse;
+        }
+    }
+
+    pub fn close_revert_modal(&mut self) {
+        self.revert_modal_seq = None;
+        self.revert_modal_scroll = 0;
+    }
+
+    pub fn scroll_revert_modal_by(&mut self, delta: isize) {
+        let next = (self.revert_modal_scroll as isize + delta)
+            .clamp(0, self.revert_modal_scroll_max as isize);
+        self.revert_modal_scroll = next as u16;
+    }
+
+    pub fn confirm_revert_modal(&mut self) -> Option<TuiAction> {
+        let seq = self.revert_modal_seq.take()?;
+        self.revert_modal_scroll = 0;
+        let b = self.current_board()?;
+        Some(TuiAction::RevertCheckpoint {
+            workspace_dir: PathBuf::from(&b.workspace_dir),
+            seq,
+        })
+    }
+
+    pub fn open_project_picker(&mut self) {
+        self.discussion_open = false;
+        self.answers_modal_open = false;
+        self.revert_modal_seq = None;
+        self.project_picker_open = true;
+        self.project_picker_query.clear();
+        self.project_picker_scroll = 0;
+        self.mode = InputMode::Browse;
+        let rows = self.filtered_project_workspace_indices();
+        self.project_picker_selected = rows
+            .iter()
+            .position(|&idx| idx == self.active_workspace_idx)
+            .unwrap_or(0);
+    }
+
+    pub fn close_project_picker(&mut self) {
+        self.project_picker_open = false;
+        self.project_picker_query.clear();
+    }
+
+    pub fn scroll_project_picker_by(&mut self, delta: isize) {
+        let next = (self.project_picker_scroll as isize + delta)
+            .clamp(0, self.project_picker_scroll_max as isize);
+        self.project_picker_scroll = next as u16;
+    }
+
+    /// Groups all boards by project name (sorted alphabetically), with workspaces inside each
+    /// project ordered `"main"` first then alphabetically.
+    pub fn projects(&self) -> Vec<ProjectGroup> {
+        let mut by_project: HashMap<String, Vec<WorkspaceEntry>> = HashMap::new();
+        for (board_idx, b) in self.boards.iter().enumerate() {
+            let (project, ws_name) = b.project_and_workspace();
+            let open_count = b
+                .questions
+                .iter()
+                .filter(|q| q.status == QuestionStatus::Open)
+                .count();
+            by_project.entry(project).or_default().push(WorkspaceEntry {
+                board_idx,
+                name: ws_name,
+                open_count,
+            });
+        }
+        let mut groups: Vec<ProjectGroup> = by_project
+            .into_iter()
+            .map(|(name, mut workspaces)| {
+                workspaces.sort_by(|a, b| {
+                    let a_main = a.name == "main";
+                    let b_main = b.name == "main";
+                    b_main.cmp(&a_main).then_with(|| a.name.cmp(&b.name))
+                });
+                let open_count = workspaces.iter().map(|w| w.open_count).sum();
+                ProjectGroup {
+                    name,
+                    open_count,
+                    workspaces,
+                }
+            })
+            .collect();
+        groups.sort_by(|a, b| a.name.cmp(&b.name));
+        groups
+    }
+
+    /// Returns the filtered list of `ProjectGroup`s matching `self.project_picker_query`.
+    pub fn filtered_projects(&self) -> Vec<ProjectGroup> {
+        let q = self.project_picker_query.trim().to_lowercase();
+        let groups = self.projects();
+        if q.is_empty() {
+            return groups;
+        }
+        groups
+            .into_iter()
+            .filter_map(|mut g| {
+                if g.name.to_lowercase().contains(&q) {
+                    return Some(g);
+                }
+                g.workspaces.retain(|w| w.name.to_lowercase().contains(&q));
+                if g.workspaces.is_empty() {
+                    None
+                } else {
+                    g.open_count = g.workspaces.iter().map(|w| w.open_count).sum();
+                    Some(g)
+                }
+            })
+            .collect()
+    }
+
+    /// Flat list of `board_idx` values in the order displayed by the Project & Workspace Switcher.
+    pub fn filtered_project_workspace_indices(&self) -> Vec<usize> {
+        self.filtered_projects()
+            .into_iter()
+            .flat_map(|g| g.workspaces.into_iter().map(|w| w.board_idx))
+            .collect()
+    }
+
+    /// Switches to `board_idx` and navigates to its first open question (or first question / Summary).
+    pub fn select_board(&mut self, board_idx: usize) {
+        if board_idx >= self.boards.len() {
+            return;
+        }
+        self.active_workspace_idx = board_idx;
+        let next_page = self
+            .boards
+            .get(board_idx)
+            .and_then(|b| {
+                b.questions
+                    .iter()
+                    .find(|q| q.status == QuestionStatus::Open)
+                    .or_else(|| b.questions.first())
+                    .map(|q| ActivePage::Question(q.code.clone()))
+            })
+            .unwrap_or(ActivePage::Summary);
+        self.hide_answered = self
+            .boards
+            .get(board_idx)
+            .map(|b| b.hide_answered)
+            .unwrap_or(false);
+        self.set_active_page(next_page);
+    }
+
+    /// Cycles workspaces within the currently active project (or across all boards if only 1 workspace).
+    pub fn cycle_workspace_in_project(&mut self) {
+        if self.boards.is_empty() {
+            return;
+        }
+        let active_proj = self
+            .current_board()
+            .map(BoardRecord::project_name)
+            .unwrap_or_default();
+        let groups = self.projects();
+        if let Some(group) = groups.into_iter().find(|g| g.name == active_proj) {
+            if group.workspaces.len() > 1 {
+                let pos = group
+                    .workspaces
+                    .iter()
+                    .position(|w| w.board_idx == self.active_workspace_idx)
+                    .unwrap_or(0);
+                let next_idx = group.workspaces[(pos + 1) % group.workspaces.len()].board_idx;
+                self.select_board(next_idx);
+                return;
+            }
+        }
+        let next = (self.active_workspace_idx + 1) % self.boards.len();
+        self.select_board(next);
+    }
+
     pub fn scroll_answers_modal_by(&mut self, delta: isize) {
         self.answers_modal_follow_focus = false;
         let next = (self.answers_modal_scroll as isize + delta)
@@ -307,8 +528,15 @@ impl App {
         self.answers_modal_scroll = next as u16;
     }
 
-    /// Scrolls whichever panel currently has focus (works for Sidebar, Question, Answers, ActionLog, Discussion, or Expanded Answers modal).
-    pub fn scroll_active_panel(&mut self, delta: isize) {
+    pub fn scroll_panel_at(&mut self, x: u16, y: u16, delta: isize) {
+        if self.revert_modal_seq.is_some() {
+            self.scroll_revert_modal_by(delta);
+            return;
+        }
+        if self.project_picker_open {
+            self.scroll_project_picker_by(delta);
+            return;
+        }
         if self.discussion_open {
             self.scroll_discussion_by(delta);
             return;
@@ -316,6 +544,52 @@ impl App {
         if self.answers_modal_open {
             self.scroll_answers_modal_by(delta);
             return;
+        }
+        let hit = |r: Rect| x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height;
+        let target = if self.layout.answers_area.is_some_and(hit) {
+            Some(Focus::Answers)
+        } else if self.layout.question_area.is_some_and(hit) {
+            Some(Focus::Question)
+        } else if self.layout.action_log_area.is_some_and(hit) {
+            Some(Focus::ActionLog)
+        } else if self.layout.sidebar_area.width > 0 && hit(self.layout.sidebar_area) {
+            Some(Focus::Sidebar)
+        } else {
+            None
+        };
+        let panel = target.unwrap_or(self.focus);
+        if panel == Focus::Answers {
+            self.answers_follow_focus = false;
+        }
+        let (off, max) = match panel {
+            Focus::Sidebar => (&mut self.sidebar_scroll, self.sidebar_scroll_max),
+            Focus::Question => (&mut self.scroll_offset, self.scroll_max),
+            Focus::Answers => (&mut self.answers_scroll, self.answers_scroll_max),
+            Focus::ActionLog => (&mut self.action_log_scroll, self.action_log_scroll_max),
+        };
+        *off = (*off as isize + delta).clamp(0, max as isize) as u16;
+    }
+
+    /// Scrolls whichever panel currently has focus (works for Sidebar, Question, Answers, ActionLog, Discussion, or Expanded Answers modal).
+    pub fn scroll_active_panel(&mut self, delta: isize) {
+        if self.revert_modal_seq.is_some() {
+            self.scroll_revert_modal_by(delta);
+            return;
+        }
+        if self.project_picker_open {
+            self.scroll_project_picker_by(delta);
+            return;
+        }
+        if self.discussion_open {
+            self.scroll_discussion_by(delta);
+            return;
+        }
+        if self.answers_modal_open {
+            self.scroll_answers_modal_by(delta);
+            return;
+        }
+        if self.focus == Focus::Answers {
+            self.answers_follow_focus = false;
         }
         let (off, max) = match self.focus {
             Focus::Sidebar => (&mut self.sidebar_scroll, self.sidebar_scroll_max),
@@ -328,6 +602,7 @@ impl App {
 
     pub fn open_discussion(&mut self) {
         self.answers_modal_open = false;
+        self.project_picker_open = false;
         self.discussion_open = true;
         self.mode = InputMode::Compose(ComposeTarget::Ask);
     }
@@ -498,7 +773,11 @@ impl App {
     }
 
     pub fn discussion_draft_key(&self) -> String {
-        format!("{}:discussion", self.page_key())
+        let ws = self
+            .current_board()
+            .map(|b| b.workspace_key.as_str())
+            .unwrap_or("none");
+        format!("{ws}:discussion")
     }
 
     pub fn active_composer_key(&self) -> String {
@@ -750,33 +1029,10 @@ impl App {
         let ws = PathBuf::from(&record.workspace_dir);
         self.drafts.remove(&key);
 
-        match &self.active_page {
-            ActivePage::Summary => Some(TuiAction::Steer {
-                workspace_dir: ws,
-                text,
-                images,
-            }),
-            ActivePage::Section(sec) => Some(TuiAction::AskSection {
-                workspace_dir: ws,
-                section: sec.clone(),
-                text,
-                images,
-            }),
-            ActivePage::Question(code) => Some(TuiAction::AskAgent {
-                workspace_dir: ws,
-                code: code.clone(),
-                text,
-                images,
-            }),
-        }
-    }
-
-    fn revert_selected_checkpoint(&self) -> Option<TuiAction> {
-        let b = self.current_board()?;
-        let cp = b.checkpoints.get(self.selected_checkpoint)?;
-        Some(TuiAction::RevertCheckpoint {
-            workspace_dir: PathBuf::from(&b.workspace_dir),
-            seq: cp.seq,
+        Some(TuiAction::Steer {
+            workspace_dir: ws,
+            text,
+            images,
         })
     }
 
@@ -885,6 +1141,13 @@ impl App {
             return self.send_plan_action();
         }
 
+        if self.revert_modal_seq.is_some() {
+            return self.handle_revert_modal_key(key);
+        }
+        if self.project_picker_open {
+            return self.handle_project_picker_key(key);
+        }
+
         match &self.mode {
             InputMode::Compose(_) => match key.code {
                 KeyCode::Esc => {
@@ -984,10 +1247,10 @@ impl App {
                 }
             }
             KeyCode::Char('w') => {
-                if !self.boards.is_empty() {
-                    self.active_workspace_idx = (self.active_workspace_idx + 1) % self.boards.len();
-                    self.set_active_page(ActivePage::Summary);
-                }
+                self.cycle_workspace_in_project();
+            }
+            KeyCode::Char('p') => {
+                self.open_project_picker();
             }
             KeyCode::Char('i') | KeyCode::Char('/') => {
                 self.open_discussion();
@@ -999,7 +1262,7 @@ impl App {
                 }
             }
             KeyCode::Char('r') if self.focus == Focus::ActionLog => {
-                return self.revert_selected_checkpoint();
+                self.open_revert_modal();
             }
             KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.scroll_active_panel(-8);
@@ -1063,7 +1326,7 @@ impl App {
                     return self.answer_or_submit_focused();
                 }
                 Focus::ActionLog => {
-                    return self.revert_selected_checkpoint();
+                    self.open_revert_modal();
                 }
             },
             KeyCode::Char('A') => {
@@ -1093,6 +1356,7 @@ impl App {
                     let count = self.current_question_option_count();
                     if count > 0 {
                         self.focused_option = (self.focused_option + 1) % count;
+                        self.answers_follow_focus = true;
                     }
                 }
                 Focus::ActionLog => {
@@ -1112,6 +1376,7 @@ impl App {
                     let count = self.current_question_option_count();
                     if count > 0 {
                         self.focused_option = (self.focused_option + count - 1) % count;
+                        self.answers_follow_focus = true;
                     }
                 }
                 Focus::ActionLog => {
@@ -1131,6 +1396,73 @@ impl App {
                     self.focused_option = idx;
                     return self.toggle_and_persist_option(idx);
                 }
+            }
+            _ => {}
+        }
+        None
+    }
+
+    fn handle_revert_modal_key(&mut self, key: KeyEvent) -> Option<TuiAction> {
+        match key.code {
+            KeyCode::Enter | KeyCode::Char('y') => return self.confirm_revert_modal(),
+            KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('q') => {
+                self.close_revert_modal();
+            }
+            KeyCode::Down | KeyCode::Char('j') => self.scroll_revert_modal_by(1),
+            KeyCode::Up | KeyCode::Char('k') => self.scroll_revert_modal_by(-1),
+            KeyCode::PageDown => self.scroll_revert_modal_by(8),
+            KeyCode::PageUp => self.scroll_revert_modal_by(-8),
+            _ => {}
+        }
+        None
+    }
+
+    fn handle_project_picker_key(&mut self, key: KeyEvent) -> Option<TuiAction> {
+        let rows = self.filtered_project_workspace_indices();
+        match key.code {
+            KeyCode::Esc => {
+                self.close_project_picker();
+            }
+            KeyCode::Enter => {
+                if let Some(&board_idx) = rows.get(self.project_picker_selected) {
+                    self.select_board(board_idx);
+                }
+                self.close_project_picker();
+            }
+            KeyCode::Down | KeyCode::Tab => {
+                if !rows.is_empty() {
+                    self.project_picker_selected = (self.project_picker_selected + 1) % rows.len();
+                }
+            }
+            KeyCode::Up | KeyCode::BackTab => {
+                if !rows.is_empty() {
+                    self.project_picker_selected =
+                        (self.project_picker_selected + rows.len() - 1) % rows.len();
+                }
+            }
+            KeyCode::Char('j') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if !rows.is_empty() {
+                    self.project_picker_selected = (self.project_picker_selected + 1) % rows.len();
+                }
+            }
+            KeyCode::Char('k') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if !rows.is_empty() {
+                    self.project_picker_selected =
+                        (self.project_picker_selected + rows.len() - 1) % rows.len();
+                }
+            }
+            KeyCode::Backspace => {
+                self.project_picker_query.pop();
+                self.project_picker_selected = 0;
+                self.project_picker_scroll = 0;
+            }
+            KeyCode::Char(c)
+                if !key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.contains(KeyModifiers::ALT) =>
+            {
+                self.project_picker_query.push(c);
+                self.project_picker_selected = 0;
+                self.project_picker_scroll = 0;
             }
             _ => {}
         }
@@ -1258,11 +1590,11 @@ impl App {
         };
         match mouse.kind {
             MouseEventKind::ScrollDown => {
-                self.scroll_active_panel(3);
+                self.scroll_panel_at(mouse.column, mouse.row, 3);
                 return None;
             }
             MouseEventKind::ScrollUp => {
-                self.scroll_active_panel(-3);
+                self.scroll_panel_at(mouse.column, mouse.row, -3);
                 return None;
             }
             MouseEventKind::Drag(MouseButton::Left) => {
@@ -1303,7 +1635,11 @@ impl App {
                 return None;
             }
             MouseEventKind::Down(MouseButton::Left) => {
-                if !self.discussion_open && !self.answers_modal_open {
+                if !self.discussion_open
+                    && !self.answers_modal_open
+                    && !self.project_picker_open
+                    && self.revert_modal_seq.is_none()
+                {
                     if let Some(&(_, handle)) = self
                         .layout
                         .resize_handles
@@ -1324,6 +1660,43 @@ impl App {
         let x = mouse.column;
         let y = mouse.row;
         let hit = |r: Rect| x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height;
+
+        if self.revert_modal_seq.is_some() {
+            if let Some(rect) = self.layout.revert_confirm_button {
+                if hit(rect) {
+                    return self.confirm_revert_modal();
+                }
+            }
+            if let Some(rect) = self.layout.revert_cancel_button {
+                if hit(rect) {
+                    self.close_revert_modal();
+                    return None;
+                }
+            }
+            if let Some(win) = self.layout.revert_modal_area {
+                if !hit(win) {
+                    self.close_revert_modal();
+                }
+            }
+            return None;
+        }
+
+        if self.project_picker_open {
+            if let Some(win) = self.layout.project_picker_area {
+                if !hit(win) {
+                    self.close_project_picker();
+                    return None;
+                }
+            }
+            for &(rect, board_idx) in &self.layout.project_picker_rows {
+                if hit(rect) {
+                    self.select_board(board_idx);
+                    self.close_project_picker();
+                    return None;
+                }
+            }
+            return None;
+        }
 
         if self.discussion_open {
             if let Some(win) = self.layout.discussion_window_area {
@@ -1391,10 +1764,16 @@ impl App {
             }
         }
 
+        if let Some(rect) = self.layout.project_pill_rect {
+            if hit(rect) {
+                self.open_project_picker();
+                return None;
+            }
+        }
+
         for &(rect, ws_idx) in &self.layout.workspace_tabs {
             if hit(rect) {
-                self.active_workspace_idx = ws_idx;
-                self.set_active_page(ActivePage::Summary);
+                self.select_board(ws_idx);
                 return None;
             }
         }
@@ -1460,7 +1839,8 @@ impl App {
         if let Some(rect) = self.layout.revert_button {
             if hit(rect) {
                 self.focus = Focus::ActionLog;
-                return self.revert_selected_checkpoint();
+                self.open_revert_modal();
+                return None;
             }
         }
 

@@ -67,6 +67,22 @@ fn renders_flowchart_and_sequence_diagram_and_toggles_raw_on_m_and_fallbacks_cle
     let joined_fitted = fitted.join("\n");
     assert!(joined_fitted.contains("Axum Daemon"));
     assert!(joined_fitted.contains("piqado.db WAL"));
+    // Straight vertical arrows: no 1-cell horizontal jogs (`└┐` / `┌┘`) between boxes
+    assert!(
+        !joined_fitted.contains("└┐") && !joined_fitted.contains("┌┘"),
+        "expected straight vertical arrows without jogs:\n{joined_fitted}"
+    );
+    // Centered within max_width (50): non-empty lines have leading left margin > 0
+    let min_left_pad = fitted
+        .iter()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| l.chars().take_while(|c| *c == ' ').count())
+        .min()
+        .unwrap_or(0);
+    assert!(
+        min_left_pad >= 10,
+        "expected centered diagram inside 50 cols, got left pad {min_left_pad}:\n{joined_fitted}"
+    );
 
     // Vertical TD flowchart collapses stretched vertical connector runs to 1 line per gap
     let vertical =

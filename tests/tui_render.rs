@@ -116,7 +116,8 @@ fn renders_sidebar_question_section_summary_and_narrow_autocollapse() {
     term.draw(|f| render(f, &mut app)).unwrap();
     let txt = buffer_text(&term);
     assert!(txt.contains("alpha"));
-    assert!(txt.contains("beta"));
+    assert!(txt.contains("main"));
+    assert!(txt.contains("[+1]"));
     assert!(txt.contains("★ Summary"));
     assert!(txt.contains("§ Export"));
     assert!(txt.contains("Q1"));
@@ -130,21 +131,39 @@ fn renders_sidebar_question_section_summary_and_narrow_autocollapse() {
     assert!(txt.contains("Action Log"));
     assert!(txt.contains("Send Plan (S)"));
 
+    // Pressing `p` opens the Project & Workspace Switcher modal showing all projects (`alpha`, `beta`)
+    app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
+    assert!(app.project_picker_open);
+    term.draw(|f| render(f, &mut app)).unwrap();
+    let txt_proj = buffer_text(&term);
+    assert!(txt_proj.contains("Projects & Workspaces"));
+    assert!(txt_proj.contains("alpha"));
+    assert!(txt_proj.contains("beta"));
+    // Typing filters to `beta` and Enter switches to it; Esc/switch back to `alpha`
+    for ch in "bet".chars() {
+        app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(!app.project_picker_open);
+    assert_eq!(app.current_board().unwrap().project_name(), "beta");
+    app.select_board(0);
+    app.active_page = ActivePage::Question("Q1".into());
+    term.draw(|f| render(f, &mut app)).unwrap();
+
     // Wide layout puts Action Log on the right of Answers; Discussion is hidden by default
     let wide_ans = app.layout.answers_area.unwrap();
     let wide_log = app.layout.action_log_area.unwrap();
     assert!(wide_log.x >= wide_ans.x + wide_ans.width);
     assert!(app.layout.discussion_window_area.is_none());
 
-    // Pressing `i` opens the distinct Discussion window with dimmed backdrop; `Esc` closes it
+    // Pressing `i` opens the worktree-based Discussion window with dimmed backdrop; `Esc` closes it
     app.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
     assert!(app.discussion_open);
     term.draw(|f| render(f, &mut app)).unwrap();
     let txt_disc = buffer_text(&term);
     assert!(app.layout.discussion_window_area.is_some());
-    assert!(txt_disc.contains("Discussion"));
-    assert!(txt_disc.contains("[Comma]"));
-    assert!(txt_disc.contains("[Tab]"));
+    assert!(txt_disc.contains("Discussion — alpha/main"));
+    assert!(txt_disc.contains("Keep CSV fast"));
     // Background cell outside modal is dimmed
     assert!(term.backend().buffer()[(0, 0)]
         .modifier
