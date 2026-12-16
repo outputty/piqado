@@ -6,27 +6,10 @@ use ratatui::Frame;
 
 use crate::board::QuestionBoard;
 use crate::tui::app::{App, Focus};
-use crate::tui::markdown::{highlight_code, render_markdown_with_width};
-use crate::tui::{render_scrollable_body, wrapped_line_rows};
-
-fn push_blank_if_needed(lines: &mut Vec<Line<'static>>) {
-    if lines
-        .last()
-        .is_some_and(|l| !l.spans.is_empty() && !l.to_string().trim().is_empty())
-    {
-        lines.push(Line::from(""));
-    }
-}
-
-fn indent_lines(lines: Vec<Line<'static>>, prefix: &'static str) -> Vec<Line<'static>> {
-    lines
-        .into_iter()
-        .map(|mut line| {
-            line.spans.insert(0, Span::raw(prefix));
-            line
-        })
-        .collect()
-}
+use crate::tui::{
+    push_blank_if_needed, push_code_section, push_markdown_section, render_scrollable_body,
+    wrapped_line_rows,
+};
 
 pub fn render_summary_page(frame: &mut Frame, area: Rect, app: &mut App, board: &QuestionBoard) {
     app.layout.question_area = Some(area);
@@ -38,9 +21,18 @@ pub fn render_summary_page(frame: &mut Frame, area: Rect, app: &mut App, board: 
     app.layout.answer_composer_area = None;
 
     let summary = board.get_summary();
+    let fmt_at = |at: &str| {
+        chrono::DateTime::parse_from_rfc3339(at)
+            .map(|dt| {
+                dt.with_timezone(&chrono::Local)
+                    .format("%Y-%m-%d %H:%M")
+                    .to_string()
+            })
+            .unwrap_or_else(|_| at.to_string())
+    };
     let meta = match (&summary.after, &summary.at) {
-        (Some(after), Some(at)) => format!(" (updated after {after} at {at})"),
-        (None, Some(at)) => format!(" (updated at {at})"),
+        (Some(after), Some(at)) => format!(" (updated after {after} at {})", fmt_at(at)),
+        (None, Some(at)) => format!(" (updated at {})", fmt_at(at)),
         _ => String::new(),
     };
     let zoom_suffix = if app.zoomed && app.focus == Focus::Question {
@@ -74,7 +66,16 @@ pub fn render_summary_page(frame: &mut Frame, area: Rect, app: &mut App, board: 
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut url_line_indices: Vec<(usize, String)> = Vec::new();
     if let Some(ref tickets) = summary.tickets {
-        for ticket in tickets {
+        for (idx, ticket) in tickets.iter().enumerate() {
+            if idx > 0 {
+                push_blank_if_needed(&mut lines);
+                let rule_w = main_inner.width.saturating_sub(2).max(1) as usize;
+                lines.push(Line::from(Span::styled(
+                    "─".repeat(rule_w),
+                    Style::default().fg(Color::DarkGray),
+                )));
+                lines.push(Line::from(""));
+            }
             if let Some(ref url) = ticket.url {
                 lines.push(Line::from(Span::styled(
                     format!("■ {}", ticket.title),
@@ -83,15 +84,12 @@ pub fn render_summary_page(frame: &mut Frame, area: Rect, app: &mut App, board: 
                         .add_modifier(Modifier::BOLD),
                 )));
                 let url_idx = lines.len();
-                lines.push(Line::from(vec![
-                    Span::raw("  "),
-                    Span::styled(
-                        url.clone(),
-                        Style::default()
-                            .fg(Color::LightBlue)
-                            .add_modifier(Modifier::UNDERLINED),
-                    ),
-                ]));
+                lines.push(Line::from(Span::styled(
+                    url.clone(),
+                    Style::default()
+                        .fg(Color::LightBlue)
+                        .add_modifier(Modifier::UNDERLINED),
+                )));
                 url_line_indices.push((url_idx, url.clone()));
             } else {
                 lines.push(Line::from(Span::styled(
@@ -101,45 +99,50 @@ pub fn render_summary_page(frame: &mut Frame, area: Rect, app: &mut App, board: 
                         .add_modifier(Modifier::BOLD),
                 )));
             }
-            lines.push(Line::from(format!("  Problem: {}", ticket.problem)));
-            lines.push(Line::from(format!("  Solution: {}", ticket.solution)));
+
+            push_markdown_section(
+                &mut lines,
+                "Problem",
+                Color::White,
+                &ticket.problem,
+                app.show_raw_mermaid,
+                md_width,
+            );
+            push_markdown_section(
+                &mut lines,
+                "Solution",
+                Color::White,
+                &ticket.solution,
+                app.show_raw_mermaid,
+                md_width,
+            );
             if let Some(ref es) = ticket.end_state {
-                lines.push(Line::from(format!("  End state: {es}")));
+                push_markdown_section(
+                    &mut lines,
+                    "End state",
+                    Color::White,
+                    es,
+                    app.show_raw_mermaid,
+                    md_width,
+                );
             }
             if let Some(ref arch) = ticket.architecture {
-                push_blank_if_needed(&mut lines);
-                lines.push(Line::from(Span::styled(
-                    "  Architecture:",
-                    Style::default().fg(Color::Gray),
-                )));
-                lines.extend(render_markdown_with_width(
+                push_markdown_section(
+                    &mut lines,
+                    "Architecture",
+                    Color::White,
                     arch,
                     app.show_raw_mermaid,
                     md_width,
-                ));
+                );
             }
             let lang = ticket.language.as_deref();
             if let Some(ref before) = ticket.before {
-                push_blank_if_needed(&mut lines);
-                lines.push(Line::from(Span::styled(
-                    "  Before:",
-                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-                )));
-                lines.extend(indent_lines(highlight_code(before, lang), "  "));
-                lines.push(Line::from(""));
+                push_code_section(&mut lines, "Before", Color::Red, before, lang);
             }
             if let Some(ref after) = ticket.after {
-                push_blank_if_needed(&mut lines);
-                lines.push(Line::from(Span::styled(
-                    "  After:",
-                    Style::default()
-                        .fg(Color::Green)
-                        .add_modifier(Modifier::BOLD),
-                )));
-                lines.extend(indent_lines(highlight_code(after, lang), "  "));
-                lines.push(Line::from(""));
+                push_code_section(&mut lines, "After", Color::Green, after, lang);
             }
-            push_blank_if_needed(&mut lines);
         }
     } else {
         lines.push(Line::from(Span::styled(
@@ -169,18 +172,15 @@ pub fn render_summary_page(frame: &mut Frame, area: Rect, app: &mut App, board: 
             if vis_start < vis_stop {
                 let y = main_inner.y + (vis_start - scroll) as u16;
                 let height = (vis_stop - vis_start) as u16;
-                let (x, width) = if row_h == 1 {
-                    let x = main_inner.x.saturating_add(2);
-                    let w =
-                        (line_w.saturating_sub(2) as u16).min(main_inner.width.saturating_sub(2));
-                    (x, w)
+                let width = if row_h == 1 {
+                    (line_w as u16).min(main_inner.width)
                 } else {
-                    (main_inner.x, main_inner.width)
+                    main_inner.width
                 };
                 if width > 0 {
                     app.layout
                         .url_links
-                        .push((Rect::new(x, y, width, height), url));
+                        .push((Rect::new(main_inner.x, y, width, height), url));
                 }
             }
         }
