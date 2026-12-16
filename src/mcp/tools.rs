@@ -220,6 +220,57 @@ pub struct TaskActivateParams {
     pub title: Option<String>,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct TodoManageParams {
+    /// Action to perform: create, get, list, update, delete.
+    pub action: String,
+    #[serde(default)]
+    pub todo_id: Option<String>,
+    #[serde(default)]
+    pub task_id: Option<String>,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub parent_id: Option<String>,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub subject: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub plan: Option<String>,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub code_example: Option<String>,
+    #[serde(default)]
+    pub blocked_by: Vec<String>,
+    #[serde(default)]
+    pub add_blocked_by: Vec<String>,
+    #[serde(default)]
+    pub remove_blocked_by: Vec<String>,
+    #[serde(default)]
+    pub blocked_reason: Option<String>,
+    #[serde(default)]
+    pub pr_url: Option<String>,
+    #[serde(default)]
+    pub complete_children: bool,
+    #[serde(default)]
+    pub filter: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SyncRunParams {
+    pub project_id: String,
+    pub provider: String,
+    #[serde(default)]
+    pub default_task_id: Option<String>,
+    /// Optional explicit MCP Task ID to track sync progress via `tasks/get`.
+    #[serde(default)]
+    pub mcp_task_id: Option<String>,
+}
+
 #[tool_router(vis = "pub(crate)")]
 impl PiqadoMcpServer {
     #[tool(
@@ -687,6 +738,209 @@ impl PiqadoMcpServer {
             )
             .with_mime_type("application/json"),
         ];
+        Ok(structured_with_links(text, structured, links))
+    }
+
+    #[tool(
+        description = "Create, list, get, update, or delete native hierarchical todos/issues on a v2 task (with dependency cycle rejection, complete_children, and filter support)."
+    )]
+    pub async fn todo_manage(
+        &self,
+        Parameters(params): Parameters<TodoManageParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let (method, rpc_params) = match params.action.as_str() {
+            "create" => (
+                "todo.create",
+                serde_json::json!({
+                    "id": params.todo_id,
+                    "task_id": params.task_id,
+                    "parent_id": params.parent_id,
+                    "kind": params.kind.unwrap_or_else(|| "step".to_string()),
+                    "subject": params.subject,
+                    "status": params.status,
+                    "plan": params.plan,
+                    "summary": params.summary,
+                    "code_example": params.code_example,
+                    "blocked_by": params.blocked_by,
+                    "blocked_reason": params.blocked_reason,
+                    "pr_url": params.pr_url,
+                }),
+            ),
+            "get" => ("todo.get", serde_json::json!({ "todo_id": params.todo_id })),
+            "list" => (
+                "todo.list",
+                serde_json::json!({
+                    "task_id": params.task_id,
+                    "project_id": params.project_id,
+                    "filter": params.filter.unwrap_or_else(|| "all".to_string()),
+                }),
+            ),
+            "update" => (
+                "todo.update",
+                serde_json::json!({
+                    "todo_id": params.todo_id,
+                    "parent_id": params.parent_id.map(Some),
+                    "kind": params.kind,
+                    "subject": params.subject,
+                    "status": params.status,
+                    "plan": params.plan.map(Some),
+                    "summary": params.summary.map(Some),
+                    "code_example": params.code_example.map(Some),
+                    "add_blocked_by": params.add_blocked_by,
+                    "remove_blocked_by": params.remove_blocked_by,
+                    "blocked_reason": params.blocked_reason.map(Some),
+                    "pr_url": params.pr_url.map(Some),
+                    "complete_children": params.complete_children,
+                }),
+            ),
+            "delete" => (
+                "todo.delete",
+                serde_json::json!({ "todo_id": params.todo_id }),
+            ),
+            other => {
+                return Err(McpError::invalid_params(
+                    format!("unknown todo_manage action '{other}'"),
+                    None,
+                ));
+            }
+        };
+
+        let result = self.backend.v2_rpc(method, rpc_params).await?;
+        let text = serde_json::to_string_pretty(&result).unwrap_or_default();
+        let mut links = Vec::new();
+        if let Some(tid) = params
+            .task_id
+            .as_deref()
+            .or_else(|| result.get("task_id").and_then(|v| v.as_str()))
+        {
+            links.push(
+                Resource::new(
+                    format!("piqado://tasks/{tid}/todos"),
+                    format!("Task {tid} Todos"),
+                )
+                .with_mime_type("application/json"),
+            );
+        }
+        Ok(structured_with_links(text, result, links))
+    }
+
+    #[tool(
+        description = "Run bidirectional sync between local todos and a registered SyncProvider, reporting MCP Task progress notifications."
+    )]
+    pub async fn sync_run(
+        &self,
+        Parameters(params): Parameters<SyncRunParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let mcp_task_id = params.mcp_task_id.clone().unwrap_or_else(|| {
+            format!("sync-{}-{}", params.provider, uuid::Uuid::new_v4().simple())
+        });
+        let request_id_str = Some(context.id.to_string());
+        self.task_tracker.start(
+            mcp_task_id.clone(),
+            format!(
+                "Syncing project '{}' with provider '{}'",
+                params.project_id, params.provider
+            ),
+            request_id_str,
+        );
+
+        let progress_token = context.meta.get_progress_token();
+        let peer = context.peer.clone();
+
+        let report_val = if let Some(services) = self.backend.v2_services() {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(u64, Option<u64>, String)>();
+            let notify_handle = tokio::spawn(async move {
+                while let Some((progress, total, message)) = rx.recv().await {
+                    if let Some(ref token) = progress_token {
+                        let mut param =
+                            ProgressNotificationParam::new(token.clone(), progress as f64)
+                                .with_message(message);
+                        if let Some(t) = total {
+                            param = param.with_total(t as f64);
+                        }
+                        let _ = peer.notify_progress(param).await;
+                    }
+                }
+            });
+
+            let tasks_tracker = self.task_tracker.clone();
+            let task_id_for_progress = mcp_task_id.clone();
+            let res = services
+                .sync
+                .run_sync(
+                    &params.project_id,
+                    &params.provider,
+                    params.default_task_id.as_deref(),
+                    move |completed, total, message| {
+                        tasks_tracker.update_message(&task_id_for_progress, message.clone());
+                        let _ = tx.send((completed, total, message));
+                    },
+                )
+                .await;
+            let _ = notify_handle.await;
+
+            match res {
+                Ok(report) => {
+                    let val = serde_json::to_value(&report)
+                        .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+                    let obj = val.as_object().cloned().unwrap_or_default();
+                    self.task_tracker.complete(
+                        &mcp_task_id,
+                        obj,
+                        format!(
+                            "Synced {}: pulled={}, pushed={}, conflicts={}",
+                            report.provider, report.pulled, report.pushed, report.conflicts
+                        ),
+                    );
+                    val
+                }
+                Err(err) => {
+                    self.task_tracker
+                        .fail(&mcp_task_id, format!("Sync failed: {err}"));
+                    return Err(McpError::invalid_params(err.to_string(), None));
+                }
+            }
+        } else {
+            match self
+                .backend
+                .v2_rpc(
+                    "sync.run",
+                    serde_json::json!({
+                        "project_id": params.project_id,
+                        "provider": params.provider,
+                        "default_task_id": params.default_task_id,
+                    }),
+                )
+                .await
+            {
+                Ok(val) => {
+                    let obj = val.as_object().cloned().unwrap_or_default();
+                    self.task_tracker.complete(
+                        &mcp_task_id,
+                        obj,
+                        format!("Synced {}", params.provider),
+                    );
+                    val
+                }
+                Err(err) => {
+                    self.task_tracker
+                        .fail(&mcp_task_id, format!("Sync failed: {}", err.message));
+                    return Err(err);
+                }
+            }
+        };
+
+        let structured = serde_json::json!({
+            "mcp_task_id": mcp_task_id,
+            "report": report_val,
+        });
+        let text = serde_json::to_string_pretty(&structured).unwrap_or_default();
+        let links = vec![Resource::new(
+            format!("piqado://projects/{}", params.project_id),
+            format!("Project {}", params.project_id),
+        )
+        .with_mime_type("application/json")];
         Ok(structured_with_links(text, structured, links))
     }
 }

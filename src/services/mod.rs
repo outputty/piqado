@@ -2,7 +2,9 @@ pub mod projects;
 pub mod questions;
 pub mod sessions;
 pub mod skills;
+pub mod sync;
 pub mod tasks;
+pub mod todos;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,13 +15,11 @@ pub use projects::ProjectService;
 pub use questions::QuestionService;
 pub use sessions::{SessionService, DEFAULT_GRACE_PERIOD};
 pub use skills::{BundledSkill, SkillFileEntry, SkillService};
+pub use sync::SyncService;
 pub use tasks::TaskService;
+pub use todos::TodoService;
 
 /// Composable container wiring distinct v2 application services over shared ports.
-///
-/// New services (e.g. `TodoService`, `SyncService`, `SkillService`) can be added
-/// independently by taking `Arc<dyn Storage>` and `Arc<dyn EventBus>` without altering
-/// existing services or domain invariants.
 #[derive(Clone)]
 pub struct ServiceRegistry {
     pub storage: Arc<dyn Storage>,
@@ -28,6 +28,8 @@ pub struct ServiceRegistry {
     pub sessions: SessionService,
     pub tasks: TaskService,
     pub questions: QuestionService,
+    pub todos: TodoService,
+    pub sync: SyncService,
 }
 
 impl ServiceRegistry {
@@ -45,6 +47,8 @@ impl ServiceRegistry {
             SessionService::with_grace_period(storage.clone(), events.clone(), grace_period);
         let tasks = TaskService::new(storage.clone(), events.clone());
         let questions = QuestionService::new(storage.clone(), events.clone());
+        let todos = TodoService::new(storage.clone(), events.clone());
+        let sync = SyncService::new(storage.clone(), events.clone());
         Self {
             storage,
             events,
@@ -52,6 +56,8 @@ impl ServiceRegistry {
             sessions,
             tasks,
             questions,
+            todos,
+            sync,
         }
     }
 }
