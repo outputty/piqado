@@ -1,12 +1,13 @@
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
+use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
 use crate::board::{MessageFrom, QuestionBoard};
 use crate::tui::app::App;
 use crate::tui::markdown::{highlight_code, render_markdown};
+use crate::tui::{render_composer, render_scrollable_body};
 
 pub fn render_summary_page(frame: &mut Frame, area: Rect, app: &mut App, board: &QuestionBoard) {
     app.layout.option_rows.clear();
@@ -122,24 +123,11 @@ pub fn render_summary_page(frame: &mut Frame, area: Rect, app: &mut App, board: 
         }
     }
 
-    frame.render_widget(
-        Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .scroll((app.scroll_offset, 0)),
-        chunks[1],
-    );
-
-    app.layout.composer_area = Some(chunks[2]);
-    let composer_block = Block::default()
-        .title(" Steer solution (press i to type, Enter to send) ")
-        .borders(Borders::ALL)
-        .border_style(if app.composer_focused {
-            Style::default().fg(Color::Yellow)
-        } else {
-            Style::default().fg(Color::DarkGray)
-        });
-    frame.render_widget(
-        Paragraph::new(app.current_draft()).block(composer_block),
+    render_scrollable_body(frame, chunks[1], app, lines);
+    render_composer(
+        frame,
         chunks[2],
+        app,
+        " Steer solution (press i to type, Enter to send) ",
     );
 }

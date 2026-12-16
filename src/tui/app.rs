@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
+use tui_textarea::TextArea;
 
 use crate::board::{Question, QuestionStatus};
 use crate::store::BoardRecord;
@@ -22,9 +23,16 @@ pub enum SidebarItem {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ComposerMode {
+pub enum ComposeTarget {
     Ask,
     Answer,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum InputMode {
+    #[default]
+    Browse,
+    Compose(ComposeTarget),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,15 +97,15 @@ pub struct App {
     pub boards: Vec<BoardRecord>,
     pub active_workspace_idx: usize,
     pub active_page: ActivePage,
+    pub mode: InputMode,
     pub sidebar_collapsed: Option<bool>,
     pub hide_answered: bool,
     pub show_raw_mermaid: bool,
-    pub composer_mode: ComposerMode,
-    pub composer_focused: bool,
     pub selected_options: HashMap<String, Vec<usize>>,
-    pub drafts: HashMap<String, String>,
+    pub drafts: HashMap<String, TextArea<'static>>,
     pub folded_rounds: HashSet<String>,
     pub scroll_offset: u16,
+    pub scroll_max: u16,
     pub status_message: Option<String>,
     pub layout: LayoutAreas,
 }
@@ -117,18 +125,46 @@ impl App {
             boards,
             active_workspace_idx: 0,
             active_page,
+            mode: InputMode::Browse,
             sidebar_collapsed: None,
             hide_answered,
             show_raw_mermaid: false,
-            composer_mode: ComposerMode::Ask,
-            composer_focused: false,
             selected_options: HashMap::new(),
             drafts: HashMap::new(),
             folded_rounds: HashSet::new(),
             scroll_offset: 0,
+            scroll_max: 0,
             status_message: None,
             layout: LayoutAreas::default(),
         }
+    }
+
+    pub fn is_composing(&self) -> bool {
+        matches!(self.mode, InputMode::Compose(_))
+    }
+
+    pub fn enter_compose(&mut self, target: ComposeTarget) {
+        let valid_target = match (&self.active_page, target) {
+            (ActivePage::Question(_), ComposeTarget::Answer) => ComposeTarget::Answer,
+            _ => ComposeTarget::Ask,
+        };
+        self.mode = InputMode::Compose(valid_target);
+    }
+
+    pub fn set_active_page(&mut self, page: ActivePage) {
+        if !matches!(page, ActivePage::Question(_))
+            && matches!(self.mode, InputMode::Compose(ComposeTarget::Answer))
+        {
+            self.mode = InputMode::Browse;
+        }
+        self.active_page = page;
+        self.scroll_offset = 0;
+        self.scroll_max = 0;
+    }
+
+    pub fn scroll_by(&mut self, delta: isize) {
+        let next = (self.scroll_offset as isize + delta).clamp(0, self.scroll_max as isize);
+        self.scroll_offset = next as u16;
     }
 
     /// Updates boards from SSE without losing per-page composer drafts, selections, or active page.
@@ -168,14 +204,14 @@ impl App {
         format!("{ws}:{page}")
     }
 
-    pub fn current_draft(&self) -> &str {
+    pub fn current_draft(&self) -> String {
         self.drafts
             .get(&self.page_key())
-            .map(String::as_str)
-            .unwrap_or("")
+            .map(|ta| ta.lines().join("\n"))
+            .unwrap_or_default()
     }
 
-    pub fn current_draft_mut(&mut self) -> &mut String {
+    pub fn current_textarea_mut(&mut self) -> &mut TextArea<'static> {
         let key = self.page_key();
         self.drafts.entry(key).or_default()
     }
@@ -281,7 +317,7 @@ impl App {
     }
 
     pub fn submit_composer(&mut self) -> Option<TuiAction> {
-        if self.composer_mode == ComposerMode::Answer {
+        if matches!(self.mode, InputMode::Compose(ComposeTarget::Answer)) {
             return self.build_answer_action();
         }
         let text = self.current_draft().trim().to_string();
@@ -315,25 +351,30 @@ impl App {
             return Some(TuiAction::Quit);
         }
 
-        if self.composer_focused {
-            match key.code {
+        match &self.mode {
+            InputMode::Compose(_) => match key.code {
                 KeyCode::Esc => {
-                    self.composer_focused = false;
+                    self.mode = InputMode::Browse;
+                    None
                 }
-                KeyCode::Enter => {
-                    return self.submit_composer();
+                KeyCode::Enter
+                    if !key.modifiers.contains(KeyModifiers::SHIFT)
+                        && !key.modifiers.contains(KeyModifiers::ALT) =>
+                {
+                    let action = self.submit_composer();
+                    self.mode = InputMode::Browse;
+                    action
                 }
-                KeyCode::Backspace => {
-                    self.current_draft_mut().pop();
+                _ => {
+                    self.current_textarea_mut().input(key);
+                    None
                 }
-                KeyCode::Char(c) => {
-                    self.current_draft_mut().push(c);
-                }
-                _ => {}
-            }
-            return None;
+            },
+            InputMode::Browse => self.handle_browse_key(key),
         }
+    }
 
+    fn handle_browse_key(&mut self, key: KeyEvent) -> Option<TuiAction> {
         match key.code {
             KeyCode::Char('q') => return Some(TuiAction::Quit),
             KeyCode::Char('m') => {
@@ -355,12 +396,17 @@ impl App {
             KeyCode::Char('w') => {
                 if !self.boards.is_empty() {
                     self.active_workspace_idx = (self.active_workspace_idx + 1) % self.boards.len();
-                    self.active_page = ActivePage::Summary;
-                    self.scroll_offset = 0;
+                    self.set_active_page(ActivePage::Summary);
                 }
             }
             KeyCode::Char('i') | KeyCode::Char('/') => {
-                self.composer_focused = true;
+                self.enter_compose(ComposeTarget::Ask);
+            }
+            KeyCode::Char('n') => {
+                self.enter_compose(ComposeTarget::Answer);
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.scroll_by(-8);
             }
             KeyCode::Char('u') => {
                 if let (Some(b), ActivePage::Question(code)) =
@@ -381,6 +427,11 @@ impl App {
                         workspace_dir: PathBuf::from(&b.workspace_dir),
                     });
                 }
+            }
+            KeyCode::PageDown => self.scroll_by(8),
+            KeyCode::PageUp => self.scroll_by(-8),
+            KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.scroll_by(8);
             }
             KeyCode::Down | KeyCode::Char('j') => {
                 self.move_sidebar(1);
@@ -405,9 +456,18 @@ impl App {
     }
 
     pub fn handle_mouse(&mut self, mouse: MouseEvent) -> Option<TuiAction> {
-        let MouseEventKind::Down(MouseButton::Left) = mouse.kind else {
-            return None;
-        };
+        match mouse.kind {
+            MouseEventKind::ScrollDown => {
+                self.scroll_by(3);
+                return None;
+            }
+            MouseEventKind::ScrollUp => {
+                self.scroll_by(-3);
+                return None;
+            }
+            MouseEventKind::Down(MouseButton::Left) => {}
+            _ => return None,
+        }
         let x = mouse.column;
         let y = mouse.row;
         let hit = |r: Rect| x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height;
@@ -415,8 +475,7 @@ impl App {
         for &(rect, ws_idx) in &self.layout.workspace_tabs {
             if hit(rect) {
                 self.active_workspace_idx = ws_idx;
-                self.active_page = ActivePage::Summary;
-                self.scroll_offset = 0;
+                self.set_active_page(ActivePage::Summary);
                 return None;
             }
         }
@@ -445,12 +504,12 @@ impl App {
 
         for (rect, item) in &self.layout.sidebar_items {
             if hit(*rect) {
-                self.active_page = match item {
+                let page = match item {
                     SidebarItem::Summary => ActivePage::Summary,
                     SidebarItem::Section(s) => ActivePage::Section(s.clone()),
                     SidebarItem::Question { code, .. } => ActivePage::Question(code.clone()),
                 };
-                self.scroll_offset = 0;
+                self.set_active_page(page);
                 return None;
             }
         }
@@ -514,7 +573,7 @@ impl App {
 
         if let Some(rect) = self.layout.composer_area {
             if hit(rect) {
-                self.composer_focused = true;
+                self.enter_compose(ComposeTarget::Ask);
             }
         }
 
@@ -536,11 +595,11 @@ impl App {
             })
             .unwrap_or(0);
         let next_idx = (cur_idx as isize + delta).rem_euclid(items.len() as isize) as usize;
-        self.active_page = match &items[next_idx] {
+        let next_page = match &items[next_idx] {
             SidebarItem::Summary => ActivePage::Summary,
             SidebarItem::Section(s) => ActivePage::Section(s.clone()),
             SidebarItem::Question { code, .. } => ActivePage::Question(code.clone()),
         };
-        self.scroll_offset = 0;
+        self.set_active_page(next_page);
     }
 }
