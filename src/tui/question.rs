@@ -315,7 +315,11 @@ pub fn render_answers_modal(
     let mut visual_row: usize = 0;
 
     let push_line =
-        |lines: &mut Vec<Line<'static>>, visual_row: &mut usize, line: Line<'static>| {
+        |lines: &mut Vec<Line<'static>>, visual_row: &mut usize, mut line: Line<'static>| {
+            line.style = line.style.remove_modifier(Modifier::UNDERLINED);
+            for span in &mut line.spans {
+                span.style = span.style.remove_modifier(Modifier::UNDERLINED);
+            }
             *visual_row += wrapped_line_rows(&line, line_w);
             lines.push(line);
         };
@@ -348,15 +352,15 @@ pub fn render_answers_modal(
         } else if is_focused {
             Style::default()
                 .fg(if selected { Color::Green } else { Color::Cyan })
-                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+                .add_modifier(Modifier::BOLD)
         } else if selected {
             Style::default()
                 .fg(Color::Green)
-                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+                .add_modifier(Modifier::BOLD)
         } else {
             Style::default()
                 .fg(Color::White)
-                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+                .add_modifier(Modifier::BOLD)
         };
 
         heading_visual_rows.push((visual_row, idx));
