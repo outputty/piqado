@@ -45,6 +45,11 @@ use crate::tui::summary::render_summary_page;
 /// Asynchronous events delivered into the TUI loop without blocking redraws.
 enum AppEvent {
     BoardsUpdated(Vec<BoardRecord>),
+    WorkspaceFocused {
+        boards: Vec<BoardRecord>,
+        workspace_key: String,
+        code: Option<String>,
+    },
     ActionError(String),
 }
 
@@ -79,9 +84,25 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     app.layout.answers_modal_option_rows.clear();
     app.layout.answers_modal_composer_area = None;
     app.layout.project_picker_rows.clear();
+    app.layout.welcome_area = None;
+    app.layout.welcome_rows.clear();
     app.layout.composer_area = None;
     app.layout.answer_composer_area = None;
     app.layout.resize_handles.clear();
+
+    if app.is_welcome_screen() {
+        app.layout.sidebar_area = Rect::default();
+        app.layout.sidebar_items.clear();
+        app.layout.main_area = area;
+        render_welcome_screen(frame, area, app);
+        if app.project_picker_open {
+            dim_backdrop(frame);
+            render_project_picker(frame, full, app);
+        }
+        render_toolbar(frame, toolbar_area, app);
+        capture_and_highlight(frame, app);
+        return;
+    }
 
     if app.zoomed && app.focus == Focus::Sidebar {
         app.layout.main_area = Rect::default();
@@ -295,6 +316,7 @@ fn capture_and_highlight(frame: &mut Frame, app: &mut App) {
 fn render_workspace_header(frame: &mut Frame, area: Rect, app: &mut App) {
     app.layout.project_pill_rect = None;
     app.layout.workspace_tabs.clear();
+    app.layout.add_worktree_rect = None;
     app.layout.send_plan_button = None;
 
     let mut spans: Vec<Span<'static>> = Vec::new();
@@ -309,34 +331,35 @@ fn render_workspace_header(frame: &mut Frame, area: Rect, app: &mut App) {
     }
 
     let groups = app.projects();
-    let active_proj_name = app
-        .current_board()
-        .map(BoardRecord::project_name)
-        .unwrap_or_default();
+    let active_proj_name = app.active_project_name().unwrap_or_default();
     let other_projects = groups.len().saturating_sub(1);
     let active_group = groups
         .iter()
         .find(|g| g.name == active_proj_name)
         .or_else(|| groups.first());
 
-    // Right-side Send Plan button width reservation
-    let send_btn = app.current_board().map(|b| {
-        let dirty = b.has_unsent_changes();
-        let label = if dirty {
-            " ● Send Plan (S) "
-        } else {
-            " ✓ Plan Sent (S) "
-        };
-        let style = if dirty {
-            Style::default()
-                .fg(Color::Black)
-                .bg(Color::Green)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(Color::Black).bg(Color::DarkGray)
-        };
-        (label, label.chars().count() as u16, style)
-    });
+    // Right-side Send Plan button width reservation (hidden on Welcome screen)
+    let send_btn = if app.is_welcome_screen() {
+        None
+    } else {
+        app.current_board().map(|b| {
+            let dirty = b.has_unsent_changes();
+            let label = if dirty {
+                " ● Send Plan (S) "
+            } else {
+                " ✓ Plan Sent (S) "
+            };
+            let style = if dirty {
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Green)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::Black).bg(Color::DarkGray)
+            };
+            (label, label.chars().count() as u16, style)
+        })
+    };
     let right_reserved = send_btn.map(|(_, w, _)| w + 1).unwrap_or(0);
     let max_left_x = area.x + area.width.saturating_sub(right_reserved);
 
@@ -373,11 +396,11 @@ fn render_workspace_header(frame: &mut Frame, area: Rect, app: &mut App) {
             x = x.saturating_add(3);
         }
 
-        let worktrees = &group.workspaces;
+        let open_ws = app.open_worktrees_for_active_project();
         let wt_focused =
             app.focus == Focus::Worktrees && !app.is_composing() && !app.discussion_open;
         let mut hidden_ws = 0usize;
-        for ws in worktrees {
+        for ws in &open_ws {
             let rel = app::format_relative_time(&ws.updated_at);
             let is_active = ws.board_idx == app.active_workspace_idx;
             let prefix = if is_active && wt_focused { "▸ " } else { "" };
@@ -426,11 +449,23 @@ fn render_workspace_header(frame: &mut Frame, area: Rect, app: &mut App) {
             spans.push(Span::raw(" "));
         }
         if hidden_ws > 0 {
-            let more = format!("+{hidden_ws}");
+            let more = format!("+{hidden_ws} ");
             let mw = more.chars().count() as u16;
             if x + mw <= max_left_x {
                 spans.push(Span::styled(more, Style::default().fg(Color::DarkGray)));
                 x = x.saturating_add(mw);
+            }
+        }
+        if !open_ws.is_empty() && group.workspaces.len() > open_ws.len() {
+            let add_label = " + ";
+            let aw = add_label.chars().count() as u16;
+            if x + aw <= max_left_x {
+                app.layout.add_worktree_rect = Some(Rect::new(x, area.y, aw, 1));
+                x = x.saturating_add(aw);
+                spans.push(Span::styled(
+                    add_label,
+                    Style::default().fg(Color::DarkGray),
+                ));
             }
         }
     }
@@ -506,10 +541,7 @@ fn render_project_picker(frame: &mut Frame, full: Rect, app: &mut App) {
         filter_area,
     );
 
-    let active_proj = app
-        .current_board()
-        .map(BoardRecord::project_name)
-        .unwrap_or_default();
+    let active_proj = app.active_project_name().unwrap_or_default();
     let groups = app.filtered_projects();
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut row_hits: Vec<(usize, String)> = Vec::new();
@@ -596,6 +628,126 @@ fn render_project_picker(frame: &mut Frame, full: Rect, app: &mut App) {
     }
 }
 
+fn render_welcome_screen(frame: &mut Frame, area: Rect, app: &mut App) {
+    let proj_name = app
+        .active_project_name()
+        .unwrap_or_else(|| "Project".into());
+    let worktrees = app.active_project_worktrees();
+
+    let card = centered_rect(64, 68, area);
+    app.layout.welcome_area = Some(card);
+
+    let border_color = if app.focus != Focus::Project {
+        Color::Cyan
+    } else {
+        Color::DarkGray
+    };
+    let block = Block::default()
+        .title(Line::from(Span::styled(
+            format!(" {proj_name} — Select a Worktree "),
+            Style::default()
+                .fg(border_color)
+                .add_modifier(Modifier::BOLD),
+        )))
+        .borders(Borders::ALL)
+        .padding(Padding::new(2, 2, 1, 1))
+        .border_style(Style::default().fg(border_color));
+    let inner = block.inner(card);
+    frame.render_widget(block, card);
+
+    if worktrees.is_empty() {
+        frame.render_widget(
+            Paragraph::new("No worktrees available for this project yet.")
+                .style(Style::default().fg(Color::DarkGray)),
+            inner,
+        );
+        return;
+    }
+
+    if app.welcome_selected >= worktrees.len() {
+        app.welcome_selected = worktrees.len().saturating_sub(1);
+    }
+
+    let mut lines: Vec<Line<'static>> = vec![
+        Line::from(Span::styled(
+            format!("No open worktrees in {proj_name}."),
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            "Choose a worktree to open (sorted by recent activity):",
+            Style::default().fg(Color::DarkGray),
+        )),
+        Line::from(""),
+    ];
+
+    let mut row_hits: Vec<(usize, usize)> = Vec::new();
+    let mut selected_line_idx = 0usize;
+
+    for (idx, wt) in worktrees.iter().enumerate() {
+        let is_selected = idx == app.welcome_selected;
+        if is_selected {
+            selected_line_idx = lines.len();
+        }
+        let cursor = if is_selected { "▸" } else { " " };
+        let num = idx + 1;
+        let open_tag = if wt.open_count > 0 {
+            format!("  ({} open)", wt.open_count)
+        } else {
+            "  (0 open)".to_string()
+        };
+        let rel = app::format_relative_time(&wt.updated_at);
+        let ts_tag = if rel.is_empty() {
+            String::new()
+        } else {
+            format!("  · {rel}")
+        };
+        let name_style = if is_selected {
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::White)
+        };
+        row_hits.push((lines.len(), wt.board_idx));
+        lines.push(Line::from(vec![
+            Span::styled(format!("{cursor} {num}. {}", wt.name), name_style),
+            Span::styled(open_tag, Style::default().fg(Color::Gray)),
+            Span::styled(ts_tag, Style::default().fg(Color::DarkGray)),
+        ]));
+    }
+
+    let target = selected_line_idx as u16;
+    let view_h = inner.height;
+    if target < app.welcome_scroll {
+        app.welcome_scroll = target;
+    } else if target >= app.welcome_scroll.saturating_add(view_h) {
+        app.welcome_scroll = target.saturating_sub(view_h.saturating_sub(1));
+    }
+
+    render_scrollable_lines(
+        frame,
+        inner,
+        &mut app.welcome_scroll,
+        &mut app.welcome_scroll_max,
+        lines,
+    );
+
+    let scroll = app.welcome_scroll as usize;
+    for (line_idx, board_idx) in row_hits {
+        if line_idx >= scroll {
+            let rel_y = (line_idx - scroll) as u16;
+            if rel_y < inner.height {
+                app.layout.welcome_rows.push((
+                    Rect::new(inner.x, inner.y + rel_y, inner.width, 1),
+                    board_idx,
+                ));
+            }
+        }
+    }
+}
+
 fn render_toolbar(frame: &mut Frame, area: Rect, app: &App) {
     let (badge, tips) = if app.revert_modal_seq.is_some() {
         (
@@ -632,6 +784,11 @@ fn render_toolbar(frame: &mut Frame, area: Rect, app: &App) {
             " ZOOMED ",
             " z/Esc restore • Shift+↑↓ scroll • y/drag copy • Tab panel • i discussion • S send plan • q quit",
         )
+    } else if app.is_welcome_screen() && app.focus != Focus::Project {
+        (
+            " WELCOME ",
+            " ↑↓ move • Enter/Space/1-9/click open worktree • p projects • Tab header • q quit",
+        )
     } else if app.focus == Focus::Project {
         (
             " PROJECT ",
@@ -640,7 +797,7 @@ fn render_toolbar(frame: &mut Frame, area: Rect, app: &App) {
     } else if app.focus == Focus::Worktrees {
         (
             " WORKTREES ",
-            " ←→/Space switch worktree • Enter/↓ enter board • Tab next • p projects • S send plan • q quit",
+            " ←→/Space switch worktree • o open more • x close tab • Enter/↓ enter board • p projects • q quit",
         )
     } else if app.focus == Focus::ActionLog {
         (
@@ -1015,10 +1172,67 @@ pub async fn run_tui(
             {
                 backoff = Duration::from_millis(250);
                 let mut stream = resp.bytes_stream();
-                while let Some(Ok(_)) = stream.next().await {
-                    if let Ok(boards) = fetch_boards(&sse_client).await {
-                        if sse_tx.send(AppEvent::BoardsUpdated(boards)).await.is_err() {
-                            return;
+                let mut sse_buf = String::new();
+                while let Some(Ok(chunk)) = stream.next().await {
+                    sse_buf.push_str(&String::from_utf8_lossy(&chunk));
+                    let mut focus_target: Option<(String, Option<String>)> = None;
+                    let mut saw_event = false;
+                    while let Some(sep) = sse_buf.find("\n\n") {
+                        let frame_str = sse_buf[..sep].to_string();
+                        sse_buf.drain(..sep + 2);
+                        let mut event_name = String::new();
+                        let mut data_lines = Vec::new();
+                        for line in frame_str.lines() {
+                            if let Some(ev) = line.strip_prefix("event:") {
+                                event_name = ev.trim().to_string();
+                            } else if let Some(d) = line.strip_prefix("data:") {
+                                data_lines.push(d.trim());
+                            }
+                        }
+                        if data_lines.is_empty() && event_name.is_empty() {
+                            continue;
+                        }
+                        saw_event = true;
+                        let payload = data_lines.join("\n");
+                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&payload) {
+                            let kind = val
+                                .get("kind")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or(event_name.as_str());
+                            if kind == "workspace_focused" {
+                                let ws_key = val
+                                    .get("workspace_key")
+                                    .and_then(|v| v.as_str())
+                                    .or_else(|| {
+                                        val.get("data")
+                                            .and_then(|d| d.get("workspace_key"))
+                                            .and_then(|v| v.as_str())
+                                    });
+                                let code = val
+                                    .get("data")
+                                    .and_then(|d| d.get("code"))
+                                    .and_then(|v| v.as_str())
+                                    .map(ToString::to_string);
+                                if let Some(key) = ws_key {
+                                    focus_target = Some((key.to_string(), code));
+                                }
+                            }
+                        }
+                    }
+                    if saw_event {
+                        if let Ok(boards) = fetch_boards(&sse_client).await {
+                            let evt = if let Some((workspace_key, code)) = focus_target {
+                                AppEvent::WorkspaceFocused {
+                                    boards,
+                                    workspace_key,
+                                    code,
+                                }
+                            } else {
+                                AppEvent::BoardsUpdated(boards)
+                            };
+                            if sse_tx.send(evt).await.is_err() {
+                                return;
+                            }
                         }
                     }
                 }
@@ -1077,6 +1291,11 @@ pub async fn run_tui(
             Some(app_evt) = rx.recv() => {
                 match app_evt {
                     AppEvent::BoardsUpdated(boards) => app.apply_boards(boards),
+                    AppEvent::WorkspaceFocused {
+                        boards,
+                        workspace_key,
+                        code,
+                    } => app.focus_workspace(boards, &workspace_key, code.as_deref()),
                     AppEvent::ActionError(msg) => app.status_message = Some(msg),
                 }
             }

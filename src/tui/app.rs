@@ -149,7 +149,10 @@ pub struct LayoutAreas {
     pub resize_handles: Vec<(Rect, ResizeHandle)>,
     pub project_pill_rect: Option<Rect>,
     pub workspace_tabs: Vec<(Rect, usize)>,
+    pub add_worktree_rect: Option<Rect>,
     pub project_picker_rows: Vec<(Rect, String)>,
+    pub welcome_area: Option<Rect>,
+    pub welcome_rows: Vec<(Rect, usize)>,
     pub send_plan_button: Option<Rect>,
     pub hide_answered_rect: Option<Rect>,
     pub archive_rect: Option<Rect>,
@@ -170,8 +173,13 @@ pub struct LayoutAreas {
 
 pub struct App {
     pub boards: Vec<BoardRecord>,
+    pub active_project: Option<String>,
     pub active_workspace_idx: usize,
+    pub open_worktrees: HashMap<String, Vec<String>>,
     pub last_project_worktree: HashMap<String, String>,
+    pub welcome_selected: usize,
+    pub welcome_scroll: u16,
+    pub welcome_scroll_max: u16,
     pub active_page: ActivePage,
     pub focus: Focus,
     pub zoomed: bool,
@@ -224,9 +232,17 @@ pub struct App {
 impl App {
     pub fn new(boards: Vec<BoardRecord>) -> Self {
         let active_workspace_idx = most_recent_board_idx(&boards);
+        let mut active_project: Option<String> = None;
+        let mut open_worktrees: HashMap<String, Vec<String>> = HashMap::new();
         let mut last_project_worktree: HashMap<String, String> = HashMap::new();
         if let Some(active) = boards.get(active_workspace_idx) {
-            last_project_worktree.insert(active.project_name(), active.workspace_key.clone());
+            let proj = active.project_name();
+            active_project = Some(proj.clone());
+            open_worktrees
+                .entry(proj.clone())
+                .or_default()
+                .push(active.workspace_key.clone());
+            last_project_worktree.insert(proj, active.workspace_key.clone());
         }
         let hide_answered = boards
             .get(active_workspace_idx)
@@ -248,8 +264,13 @@ impl App {
             .unwrap_or(0);
         Self {
             boards,
+            active_project,
             active_workspace_idx,
+            open_worktrees,
             last_project_worktree,
+            welcome_selected: 0,
+            welcome_scroll: 0,
+            welcome_scroll_max: 0,
             active_page,
             focus: Focus::Answers,
             zoomed: false,
@@ -400,10 +421,7 @@ impl App {
         self.project_picker_query.clear();
         self.project_picker_scroll = 0;
         self.mode = InputMode::Browse;
-        let active_proj = self
-            .current_board()
-            .map(BoardRecord::project_name)
-            .unwrap_or_default();
+        let active_proj = self.active_project_name().unwrap_or_default();
         let groups = self.filtered_projects();
         self.project_picker_selected = groups
             .iter()
@@ -467,12 +485,21 @@ impl App {
         groups
     }
 
+    /// Name of the currently selected project (falling back to the active board's project).
+    pub fn active_project_name(&self) -> Option<String> {
+        if let Some(ref name) = self.active_project {
+            if self.boards.iter().any(|b| b.project_name() == *name) {
+                return Some(name.clone());
+            }
+        }
+        self.current_board().map(BoardRecord::project_name)
+    }
+
     /// Returns all worktrees belonging to the active project, sorted by activity descending.
     pub fn active_project_worktrees(&self) -> Vec<WorkspaceEntry> {
-        let Some(active) = self.current_board() else {
+        let Some(proj) = self.active_project_name() else {
             return Vec::new();
         };
-        let proj = active.project_name();
         self.projects()
             .into_iter()
             .find(|g| g.name == proj)
@@ -480,26 +507,68 @@ impl App {
             .unwrap_or_default()
     }
 
-    /// Switches to `project_name`, restoring the last active worktree in that project (or its most
-    /// recently active worktree).
+    /// Returns the currently opened worktree tabs for `project_name`, sorted by activity descending.
+    pub fn open_worktrees_for_project(&self, project_name: &str) -> Vec<WorkspaceEntry> {
+        let Some(keys) = self.open_worktrees.get(project_name) else {
+            return Vec::new();
+        };
+        self.projects()
+            .into_iter()
+            .find(|g| g.name == project_name)
+            .map(|g| {
+                g.workspaces
+                    .into_iter()
+                    .filter(|w| keys.iter().any(|k| k == &w.workspace_key))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Returns the currently opened worktree tabs for the active project, sorted by activity descending.
+    pub fn open_worktrees_for_active_project(&self) -> Vec<WorkspaceEntry> {
+        let Some(proj) = self.active_project_name() else {
+            return Vec::new();
+        };
+        self.open_worktrees_for_project(&proj)
+    }
+
+    /// True when the active project has no open worktrees yet, so the Welcome screen is shown.
+    pub fn is_welcome_screen(&self) -> bool {
+        let Some(proj) = self.active_project_name() else {
+            return false;
+        };
+        self.open_worktrees_for_project(&proj).is_empty()
+    }
+
+    /// Switches to `project_name`. If that project already has open worktree tabs, activates the
+    /// last active open one; otherwise enters the Welcome screen so the user can choose which
+    /// worktree to open.
     pub fn select_project(&mut self, project_name: &str) {
         let groups = self.projects();
-        let Some(group) = groups.into_iter().find(|g| g.name == project_name) else {
+        if !groups.iter().any(|g| g.name == project_name) {
             return;
-        };
-        let target_idx = self
-            .last_project_worktree
-            .get(project_name)
-            .and_then(|key| {
-                group
-                    .workspaces
-                    .iter()
-                    .find(|w| &w.workspace_key == key)
-                    .map(|w| w.board_idx)
-            })
-            .or_else(|| group.workspaces.first().map(|w| w.board_idx));
-        if let Some(idx) = target_idx {
-            self.select_board(idx);
+        }
+        self.active_project = Some(project_name.to_string());
+        let open = self.open_worktrees_for_project(project_name);
+        if !open.is_empty() {
+            let target_idx = self
+                .last_project_worktree
+                .get(project_name)
+                .and_then(|key| {
+                    open.iter()
+                        .find(|w| &w.workspace_key == key)
+                        .map(|w| w.board_idx)
+                })
+                .unwrap_or(open[0].board_idx);
+            self.select_board(target_idx);
+        } else {
+            self.discussion_open = false;
+            self.answers_modal_open = false;
+            self.revert_modal_seq = None;
+            self.mode = InputMode::Browse;
+            self.welcome_selected = 0;
+            self.welcome_scroll = 0;
+            self.focus = Focus::Question;
         }
     }
 
@@ -521,16 +590,22 @@ impl App {
             .collect()
     }
 
-    /// Switches to `board_idx`, remembers it as the active worktree for its project, and
-    /// navigates to its first open question (or first question / Summary).
+    /// Opens `board_idx` as a worktree tab in its project (if not already open), makes it active,
+    /// and navigates to its first open question (or first question / Summary).
     pub fn select_board(&mut self, board_idx: usize) {
         if board_idx >= self.boards.len() {
             return;
         }
         self.active_workspace_idx = board_idx;
         if let Some(b) = self.boards.get(board_idx) {
-            self.last_project_worktree
-                .insert(b.project_name(), b.workspace_key.clone());
+            let proj = b.project_name();
+            let key = b.workspace_key.clone();
+            self.active_project = Some(proj.clone());
+            let entry = self.open_worktrees.entry(proj.clone()).or_default();
+            if !entry.iter().any(|k| k == &key) {
+                entry.push(key.clone());
+            }
+            self.last_project_worktree.insert(proj, key);
         }
         let next_page = self
             .boards
@@ -556,14 +631,56 @@ impl App {
         self.set_active_page(next_page);
     }
 
-    /// Cycles worktrees within the active project (in activity order).
-    pub fn cycle_workspace_in_project(&mut self) {
-        self.shift_workspace_in_project(1);
+    /// Closes the active worktree tab; if no open worktrees remain in the active project, returns
+    /// to that project's Welcome screen.
+    pub fn close_active_worktree_tab(&mut self) {
+        let Some(proj) = self.active_project_name() else {
+            return;
+        };
+        let Some(active) = self.current_board() else {
+            return;
+        };
+        let key = active.workspace_key.clone();
+        if let Some(keys) = self.open_worktrees.get_mut(&proj) {
+            keys.retain(|k| k != &key);
+        }
+        let remaining = self.open_worktrees_for_project(&proj);
+        if let Some(first) = remaining.first() {
+            self.select_board(first.board_idx);
+        } else {
+            self.welcome_selected = 0;
+            self.welcome_scroll = 0;
+            self.focus = Focus::Question;
+        }
     }
 
-    /// Moves forward (`delta > 0`) or backward (`delta < 0`) across the active project's worktrees.
+    /// Opens the next unopened worktree in the active project (or cycles open worktrees).
+    pub fn open_next_worktree_in_project(&mut self) {
+        let all = self.active_project_worktrees();
+        let open = self.open_worktrees_for_active_project();
+        if let Some(unopened) = all
+            .iter()
+            .find(|w| !open.iter().any(|o| o.workspace_key == w.workspace_key))
+        {
+            self.select_board(unopened.board_idx);
+        } else {
+            self.shift_workspace_in_project(1);
+        }
+    }
+
+    /// Cycles open worktrees within the active project (or opens the next worktree if only 1 open).
+    pub fn cycle_workspace_in_project(&mut self) {
+        let open = self.open_worktrees_for_active_project();
+        if open.len() > 1 {
+            self.shift_workspace_in_project(1);
+        } else {
+            self.open_next_worktree_in_project();
+        }
+    }
+
+    /// Moves forward (`delta > 0`) or backward (`delta < 0`) across the active project's open worktrees.
     pub fn shift_workspace_in_project(&mut self, delta: isize) {
-        let worktrees = self.active_project_worktrees();
+        let worktrees = self.open_worktrees_for_active_project();
         if worktrees.len() <= 1 {
             return;
         }
@@ -573,6 +690,45 @@ impl App {
             .unwrap_or(0) as isize;
         let next = (pos + delta).rem_euclid(worktrees.len() as isize) as usize;
         self.select_board(worktrees[next].board_idx);
+    }
+
+    /// Handles a remote focus request (e.g. clicking the `pi-piqado` extension panel in Pi):
+    /// updates boards, opens the requested worktree in its project, makes it active, and optionally
+    /// focuses a specific question code.
+    pub fn focus_workspace(
+        &mut self,
+        boards: Vec<BoardRecord>,
+        workspace_key: &str,
+        code: Option<&str>,
+    ) {
+        self.apply_boards(boards);
+        let Some(idx) = self
+            .boards
+            .iter()
+            .position(|b| b.workspace_key == workspace_key)
+        else {
+            return;
+        };
+        self.project_picker_open = false;
+        self.discussion_open = false;
+        self.answers_modal_open = false;
+        self.revert_modal_seq = None;
+        self.mode = InputMode::Browse;
+        self.select_board(idx);
+        if let Some(q_code) = code {
+            if let Some(b) = self.current_board() {
+                if b.questions.iter().any(|q| q.code == q_code) {
+                    self.set_active_page(ActivePage::Question(q_code.to_string()));
+                }
+            }
+        }
+        if let Some(b) = self.current_board() {
+            self.status_message = Some(format!(
+                "Opened {}/{}",
+                b.project_name(),
+                b.workspace_name()
+            ));
+        }
     }
 
     pub fn scroll_answers_modal_by(&mut self, delta: isize) {
@@ -597,6 +753,12 @@ impl App {
         }
         if self.answers_modal_open {
             self.scroll_answers_modal_by(delta);
+            return;
+        }
+        if self.is_welcome_screen() {
+            let next =
+                (self.welcome_scroll as isize + delta).clamp(0, self.welcome_scroll_max as isize);
+            self.welcome_scroll = next as u16;
             return;
         }
         let hit = |r: Rect| x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height;
@@ -672,7 +834,11 @@ impl App {
         let mut panels = Vec::new();
         if !self.boards.is_empty() {
             panels.push(Focus::Project);
-            if self.active_project_worktrees().len() > 1 {
+            if self.is_welcome_screen() {
+                panels.push(Focus::Question);
+                return panels;
+            }
+            if !self.open_worktrees_for_active_project().is_empty() {
                 panels.push(Focus::Worktrees);
             }
         }
@@ -807,11 +973,17 @@ impl App {
             .iter()
             .map(|b| b.workspace_key.as_str())
             .collect();
+        for keys in self.open_worktrees.values_mut() {
+            keys.retain(|k| live_keys.contains(k.as_str()));
+        }
+        self.open_worktrees.retain(|_, v| !v.is_empty());
         self.last_project_worktree
             .retain(|_, k| live_keys.contains(k.as_str()));
-        if let Some(active) = self.current_board() {
-            self.last_project_worktree
-                .insert(active.project_name(), active.workspace_key.clone());
+        if !self.is_welcome_screen() {
+            if let Some(active) = self.current_board() {
+                self.last_project_worktree
+                    .insert(active.project_name(), active.workspace_key.clone());
+            }
         }
         if let Some((hide, cp_len)) = self
             .current_board()
@@ -1306,6 +1478,9 @@ impl App {
         if self.answers_modal_open {
             return self.handle_answers_modal_key(key);
         }
+        if self.is_welcome_screen() && self.focus != Focus::Project {
+            return self.handle_welcome_key(key);
+        }
         match key.code {
             KeyCode::Char('q') => return Some(TuiAction::Quit),
             KeyCode::Char('S') => return self.send_plan_action(),
@@ -1362,6 +1537,12 @@ impl App {
             }
             KeyCode::BackTab => {
                 self.rotate_focus(-1);
+            }
+            KeyCode::Char('x') if self.focus == Focus::Worktrees => {
+                self.close_active_worktree_tab();
+            }
+            KeyCode::Char('o') => {
+                self.open_next_worktree_in_project();
             }
             KeyCode::Char('z') => {
                 self.zoomed = !self.zoomed;
@@ -1499,6 +1680,39 @@ impl App {
                 if matches!(self.active_page, ActivePage::Question(_)) {
                     self.focused_option = idx;
                     return self.toggle_and_persist_option(idx);
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+
+    fn handle_welcome_key(&mut self, key: KeyEvent) -> Option<TuiAction> {
+        let worktrees = self.active_project_worktrees();
+        match key.code {
+            KeyCode::Char('q') => return Some(TuiAction::Quit),
+            KeyCode::Char('p') => self.open_project_picker(),
+            KeyCode::Tab | KeyCode::BackTab => self.rotate_focus(1),
+            KeyCode::Down | KeyCode::Char('j') => {
+                if !worktrees.is_empty() {
+                    self.welcome_selected = (self.welcome_selected + 1) % worktrees.len();
+                }
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                if !worktrees.is_empty() {
+                    self.welcome_selected =
+                        (self.welcome_selected + worktrees.len() - 1) % worktrees.len();
+                }
+            }
+            KeyCode::Enter | KeyCode::Char(' ') => {
+                if let Some(wt) = worktrees.get(self.welcome_selected) {
+                    self.select_board(wt.board_idx);
+                }
+            }
+            KeyCode::Char(c) if ('1'..='9').contains(&c) => {
+                let idx = (c as usize) - ('1' as usize);
+                if let Some(wt) = worktrees.get(idx) {
+                    self.select_board(wt.board_idx);
                 }
             }
             _ => {}
@@ -1878,11 +2092,28 @@ impl App {
             }
         }
 
+        if let Some(rect) = self.layout.add_worktree_rect {
+            if hit(rect) {
+                self.open_next_worktree_in_project();
+                return None;
+            }
+        }
+
         for &(rect, ws_idx) in &self.layout.workspace_tabs {
             if hit(rect) {
                 self.select_board(ws_idx);
                 return None;
             }
+        }
+
+        if self.is_welcome_screen() {
+            for &(rect, board_idx) in &self.layout.welcome_rows {
+                if hit(rect) {
+                    self.select_board(board_idx);
+                    return None;
+                }
+            }
+            return None;
         }
 
         if let Some(rect) = self.layout.hide_answered_rect {

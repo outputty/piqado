@@ -365,11 +365,40 @@ fn dispatch_rpc(
         "board.get" => {
             #[derive(Deserialize)]
             struct P {
+                #[serde(alias = "workspace")]
                 workspace_dir: PathBuf,
             }
             let p: P = serde_json::from_value(params)?;
             let record = state.store.load_or_create(&p.workspace_dir)?;
             Ok(serde_json::to_value(record)?)
+        }
+        "board.focus" | "question.focus" => {
+            #[derive(Deserialize)]
+            struct P {
+                #[serde(alias = "workspace")]
+                workspace_dir: PathBuf,
+                #[serde(default)]
+                code: Option<String>,
+            }
+            let p: P = serde_json::from_value(params)?;
+            let record = state.store.load_or_create(&p.workspace_dir)?;
+            let payload = serde_json::json!({
+                "workspace_key": record.workspace_key,
+                "workspace_dir": record.workspace_dir,
+                "code": p.code,
+            });
+            let _ = state.events.send(DaemonEvent {
+                kind: "workspace_focused".to_string(),
+                workspace_key: Some(record.workspace_key.clone()),
+                board_id: Some(record.board_id.clone()),
+                data: payload.clone(),
+            });
+            Ok(serde_json::json!({
+                "ok": true,
+                "workspace_key": record.workspace_key,
+                "workspace_dir": record.workspace_dir,
+                "code": p.code,
+            }))
         }
         "board.archive" => {
             #[derive(Deserialize)]
