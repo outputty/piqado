@@ -1,6 +1,6 @@
 use std::sync::OnceLock;
 
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use syntect::easy::HighlightLines;
 use syntect::highlighting::{Theme, ThemeSet};
@@ -55,17 +55,34 @@ pub fn highlight_code(code: &str, lang: Option<&str>) -> Vec<Line<'static>> {
     out
 }
 
-/// Renders markdown (headings, bullets, fenced code blocks with `syntect`, and Mermaid diagrams)
-/// into `ratatui::text::Line`s.
+/// Renders markdown via `tui-markdown`, with `mermaid-text` for Mermaid fences and `syntect`
+/// for syntax-highlighted code blocks.
 pub fn render_markdown(md: &str, show_raw_mermaid: bool) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
+    let mut prose = String::new();
     let mut in_fence = false;
     let mut fence_lang = String::new();
     let mut fence_buf = String::new();
 
+    let flush_prose = |prose: &mut String, lines: &mut Vec<Line<'static>>| {
+        if !prose.is_empty() {
+            let text = tui_markdown::from_str(prose);
+            for line in text.lines {
+                let spans: Vec<Span<'static>> = line
+                    .spans
+                    .into_iter()
+                    .map(|s| Span::styled(s.content.into_owned(), s.style))
+                    .collect();
+                lines.push(Line::from(spans).style(line.style));
+            }
+            prose.clear();
+        }
+    };
+
     for raw_line in md.lines() {
         let trimmed = raw_line.trim_start();
         if !in_fence && trimmed.starts_with("```") {
+            flush_prose(&mut prose, &mut lines);
             in_fence = true;
             fence_lang = trimmed.trim_start_matches('`').trim().to_string();
             fence_buf.clear();
@@ -75,22 +92,17 @@ pub fn render_markdown(md: &str, show_raw_mermaid: bool) -> Vec<Line<'static>> {
             in_fence = false;
             if fence_lang == "mermaid" && !show_raw_mermaid {
                 if let Some(diagram) = render_mermaid(&fence_buf) {
-                    for dline in diagram {
-                        lines.push(Line::from(Span::styled(
-                            dline,
-                            Style::default().fg(Color::Cyan),
-                        )));
-                    }
+                    lines.extend(
+                        diagram
+                            .into_iter()
+                            .map(|l| Line::from(Span::styled(l, Style::default().fg(Color::Cyan)))),
+                    );
                     fence_buf.clear();
                     fence_lang.clear();
                     continue;
                 }
             }
-            let lang_opt = if fence_lang.is_empty() {
-                None
-            } else {
-                Some(fence_lang.as_str())
-            };
+            let lang_opt = (!fence_lang.is_empty()).then_some(fence_lang.as_str());
             lines.extend(highlight_code(&fence_buf, lang_opt));
             fence_buf.clear();
             fence_lang.clear();
@@ -99,43 +111,15 @@ pub fn render_markdown(md: &str, show_raw_mermaid: bool) -> Vec<Line<'static>> {
         if in_fence {
             fence_buf.push_str(raw_line);
             fence_buf.push('\n');
-            continue;
-        }
-
-        if let Some(h) = trimmed.strip_prefix("### ") {
-            lines.push(Line::from(Span::styled(
-                h.to_string(),
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD),
-            )));
-        } else if let Some(h) = trimmed.strip_prefix("## ") {
-            lines.push(Line::from(Span::styled(
-                h.to_string(),
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            )));
-        } else if let Some(h) = trimmed.strip_prefix("# ") {
-            lines.push(Line::from(Span::styled(
-                h.to_string(),
-                Style::default()
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD),
-            )));
-        } else if let Some(q) = trimmed.strip_prefix("> ") {
-            lines.push(Line::from(vec![
-                Span::styled("│ ", Style::default().fg(Color::DarkGray)),
-                Span::styled(q.to_string(), Style::default().fg(Color::Gray)),
-            ]));
         } else {
-            lines.push(Line::from(raw_line.to_string()));
+            prose.push_str(raw_line);
+            prose.push('\n');
         }
     }
 
+    flush_prose(&mut prose, &mut lines);
     if in_fence && !fence_buf.is_empty() {
         lines.extend(highlight_code(&fence_buf, Some(fence_lang.as_str())));
     }
-
     lines
 }
