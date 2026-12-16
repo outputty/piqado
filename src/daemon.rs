@@ -22,7 +22,8 @@ use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::StreamExt as _;
 
 use crate::board::{
-    AnswerBy, AskInput, BoardError, Question, QuestionStatus, Revision, TicketSummary,
+    AnswerBy, AskInput, BoardError, MessageFrom, Question, QuestionStatus, Revision,
+    ThreadMessage, TicketSummary,
 };
 use crate::mcp::PiqadoMcpServer;
 use crate::store::{
@@ -441,6 +442,105 @@ fn dispatch_rpc(
             state.store.save(&record)?;
             emit_board_updated(state, &record, "summary_written");
             Ok(serde_json::to_value(summary)?)
+        }
+        "board.withdraw" => {
+            #[derive(Deserialize)]
+            struct P {
+                workspace_dir: PathBuf,
+                code: String,
+            }
+            let p: P = serde_json::from_value(params)?;
+            let mut record = state.store.load_or_create(&p.workspace_dir)?;
+            let mut board = record.to_board();
+            board.withdraw(&p.code)?;
+            let q = board.get(&p.code)?.clone();
+            record.apply_board(&board);
+            state.store.save(&record)?;
+            emit_board_updated(state, &record, "question_withdrawn");
+            Ok(serde_json::to_value(q)?)
+        }
+        "board.steer" => {
+            #[derive(Deserialize)]
+            struct P {
+                workspace_dir: PathBuf,
+                text: String,
+            }
+            let p: P = serde_json::from_value(params)?;
+            let mut record = state.store.load_or_create(&p.workspace_dir)?;
+            let mut board = record.to_board();
+            board.add_steer(p.text);
+            let summary = board.summary_snapshot();
+            record.apply_board(&board);
+            state.store.save(&record)?;
+            emit_board_updated(state, &record, "summary_steered");
+            Ok(serde_json::to_value(summary)?)
+        }
+        "board.add_message" => {
+            #[derive(Deserialize)]
+            struct P {
+                workspace_dir: PathBuf,
+                code: String,
+                from: MessageFrom,
+                text: String,
+            }
+            let p: P = serde_json::from_value(params)?;
+            let mut record = state.store.load_or_create(&p.workspace_dir)?;
+            let mut board = record.to_board();
+            board.add_message(&p.code, ThreadMessage::new(p.from, p.text))?;
+            let q = board.get(&p.code)?.clone();
+            record.apply_board(&board);
+            state.store.save(&record)?;
+            emit_board_updated(state, &record, "message_added");
+            Ok(serde_json::to_value(q)?)
+        }
+        "board.add_section_message" => {
+            #[derive(Deserialize)]
+            struct P {
+                workspace_dir: PathBuf,
+                section: String,
+                from: MessageFrom,
+                text: String,
+            }
+            let p: P = serde_json::from_value(params)?;
+            let mut record = state.store.load_or_create(&p.workspace_dir)?;
+            let mut board = record.to_board();
+            board.add_section_message(&p.section, ThreadMessage::new(p.from, p.text))?;
+            let sec = board.section_of(&p.section)?;
+            record.apply_board(&board);
+            state.store.save(&record)?;
+            emit_board_updated(state, &record, "section_message_added");
+            Ok(serde_json::to_value(sec)?)
+        }
+        "board.pick_choice" => {
+            #[derive(Deserialize)]
+            struct P {
+                workspace_dir: PathBuf,
+                code: String,
+                index: usize,
+                picks: Vec<String>,
+            }
+            let p: P = serde_json::from_value(params)?;
+            let mut record = state.store.load_or_create(&p.workspace_dir)?;
+            let mut board = record.to_board();
+            board.pick_choice(&p.code, p.index, p.picks)?;
+            let q = board.get(&p.code)?.clone();
+            record.apply_board(&board);
+            state.store.save(&record)?;
+            emit_board_updated(state, &record, "choice_picked");
+            Ok(serde_json::to_value(q)?)
+        }
+        "board.toggle_hide_answered" => {
+            #[derive(Deserialize)]
+            struct P {
+                workspace_dir: PathBuf,
+                hide_answered: bool,
+            }
+            let p: P = serde_json::from_value(params)?;
+            let mut record = state.store.load_or_create(&p.workspace_dir)?;
+            record.hide_answered = p.hide_answered;
+            state.store.save(&record)?;
+            emit_board_updated(state, &record, "hide_answered_toggled");
+            Ok(serde_json::to_value(record)?)
         }
         other => Err(DaemonError::Rpc(format!("unknown method: {other}"))),
     }
