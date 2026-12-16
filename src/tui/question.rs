@@ -82,15 +82,10 @@ pub fn render_question_page(
         } else {
             Style::default().fg(Color::White)
         };
-        let has_details = opt.detail.is_some() || opt.context.is_some();
-        let detail_hint = if has_details { "  ▸ details (e)" } else { "" };
-        answer_lines.push(Line::from(vec![
-            Span::styled(
-                format!("{cursor} {marker} {letter}. {}{excl_note}", opt.label),
-                style,
-            ),
-            Span::styled(detail_hint, Style::default().fg(Color::DarkGray)),
-        ]));
+        answer_lines.push(Line::from(Span::styled(
+            format!("{cursor} {marker} {letter}. {}{excl_note}", opt.label),
+            style,
+        )));
     }
 
     if let Some(ref ans) = q.answer {
