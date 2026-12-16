@@ -81,6 +81,11 @@ pub enum TuiAction {
         index: usize,
         picks: Vec<String>,
     },
+    PickDiscussionChoice {
+        workspace_dir: PathBuf,
+        index: usize,
+        choice: String,
+    },
     ArchiveBoard {
         workspace_dir: PathBuf,
     },
@@ -215,6 +220,7 @@ pub struct App {
     pub answers_modal_scroll_max: u16,
     pub discussion_scroll: u16,
     pub discussion_scroll_max: u16,
+    pub anim_tick: u8,
     pub action_log_scroll: u16,
     pub action_log_scroll_max: u16,
     pub sidebar_scroll: u16,
@@ -306,6 +312,7 @@ impl App {
             answers_modal_scroll_max: 0,
             discussion_scroll: 0,
             discussion_scroll_max: 0,
+            anim_tick: 0,
             action_log_scroll: 0,
             action_log_scroll_max: 0,
             sidebar_scroll: 0,
@@ -830,6 +837,17 @@ impl App {
     pub fn close_discussion(&mut self) {
         self.discussion_open = false;
         self.mode = InputMode::Browse;
+    }
+
+    /// True while the Discussion modal is open and awaiting a child-agent reply.
+    pub fn is_discussion_replying(&self) -> bool {
+        self.discussion_open
+            && self.current_board().is_some_and(|b| {
+                b.summary
+                    .thread
+                    .last()
+                    .is_some_and(|m| m.from == crate::board::MessageFrom::User)
+            })
     }
 
     pub fn active_panels(&self) -> Vec<Focus> {
@@ -2038,14 +2056,11 @@ impl App {
             }
             for (rect, msg_idx, choice) in &self.layout.choice_buttons {
                 if hit(*rect) {
-                    if let (Some(b), ActivePage::Question(code)) =
-                        (self.current_board(), &self.active_page)
-                    {
-                        return Some(TuiAction::PickChoice {
+                    if let Some(b) = self.current_board() {
+                        return Some(TuiAction::PickDiscussionChoice {
                             workspace_dir: PathBuf::from(&b.workspace_dir),
-                            code: code.clone(),
                             index: *msg_idx,
-                            picks: vec![choice.clone()],
+                            choice: choice.clone(),
                         });
                     }
                 }

@@ -252,21 +252,31 @@ import json, os, sys
 
 assert "--mode" in sys.argv and "rpc" in sys.argv
 assert "--no-session" in sys.argv
-assert "--tools" in sys.argv
+assert "--exclude-tools" in sys.argv
 assert os.environ.get("PIQADO_CHILD_AGENT") == "1"
+assert os.environ.get("PIQADO_URL", "").startswith("http://")
+assert os.environ.get("PIQADO_DATA_DIR")
 
-init = json.loads(sys.stdin.readline())
-assert init["type"] == "prompt"
-assert "Build CSV export" in init["message"]
-assert "can you see this message" in init["message"]
-
-sys.stdout.write(json.dumps({"type": "response", "command": "prompt", "success": True}) + "\n")
-sys.stdout.write(json.dumps({
-    "type": "message_end",
-    "message": {"role": "assistant", "content": [{"type": "text", "text": "Yes, replying directly in Discussion!"}]}
-}) + "\n")
-sys.stdout.write(json.dumps({"type": "agent_end", "messages": []}) + "\n")
-sys.stdout.flush()
+pid = os.getpid()
+for idx, raw in enumerate(sys.stdin):
+    raw = raw.strip()
+    if not raw:
+        continue
+    init = json.loads(raw)
+    assert init["type"] == "prompt"
+    if idx == 0:
+        assert "Build CSV export" in init["message"]
+        assert "can you see this message" in init["message"]
+        reply = f"Yes, replying directly in Discussion! (pid={pid})\n[[choices: Add question | Explain more]]"
+    else:
+        reply = f"Warm follow-up! (pid={pid})"
+    sys.stdout.write(json.dumps({"type": "response", "command": "prompt", "success": True}) + "\n")
+    sys.stdout.write(json.dumps({
+        "type": "message_end",
+        "message": {"role": "assistant", "content": [{"type": "text", "text": reply}]}
+    }) + "\n")
+    sys.stdout.write(json.dumps({"type": "agent_end", "messages": []}) + "\n")
+    sys.stdout.flush()
 "#,
     )
     .unwrap();
@@ -364,7 +374,43 @@ sys.stdout.flush()
     assert_eq!(thread[0]["from"], "user");
     assert_eq!(thread[0]["text"], "can you see this message");
     assert_eq!(thread[1]["from"], "agent");
-    assert_eq!(thread[1]["text"], "Yes, replying directly in Discussion!");
+    let first_reply = thread[1]["text"].as_str().unwrap().to_string();
+    assert!(first_reply.starts_with("Yes, replying directly in Discussion! (pid="));
+    assert_eq!(
+        thread[1]["choices"],
+        serde_json::json!(["Add question", "Explain more"])
+    );
+
+    // Clicking a Discussion choice button picks it, appends user turn, and reuses the warm child PID
+    daemon
+        .rpc(
+            "board.pick_discussion_choice",
+            serde_json::json!({
+                "workspace_dir": ws,
+                "index": 1,
+                "choice": "Add question",
+            }),
+        )
+        .await
+        .unwrap();
+    let mut second_reply = String::new();
+    for _ in 0..40 {
+        let b = daemon
+            .rpc("board.get", serde_json::json!({ "workspace_dir": ws }))
+            .await
+            .unwrap();
+        let t = b["summary"]["thread"].as_array().unwrap();
+        if t.len() >= 4 {
+            assert_eq!(t[1]["picked"], serde_json::json!(["Add question"]));
+            assert_eq!(t[2]["from"], "user");
+            assert_eq!(t[2]["text"], "Add question");
+            second_reply = t[3]["text"].as_str().unwrap().to_string();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let pid_suffix = first_reply.split("(pid=").nth(1).unwrap();
+    assert_eq!(second_reply, format!("Warm follow-up! (pid={pid_suffix}"));
 
     std::env::remove_var("PIQADO_PI_BIN");
     let _ = shutdown.send(());

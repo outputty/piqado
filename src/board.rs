@@ -472,8 +472,19 @@ impl QuestionBoard {
 
     /// Appends a reply from the Discussion child agent or linked session to the Discussion thread.
     pub fn add_discussion_reply(&mut self, from: MessageFrom, text: impl Into<String>) -> bool {
+        self.add_discussion_reply_with_choices(from, text, None)
+    }
+
+    /// Appends a Discussion reply with optional clickable choice buttons.
+    pub fn add_discussion_reply_with_choices(
+        &mut self,
+        from: MessageFrom,
+        text: impl Into<String>,
+        choices: Option<Vec<String>>,
+    ) -> bool {
         let reply = text.into();
-        if reply.trim().is_empty() {
+        let has_choices = choices.as_ref().is_some_and(|c| !c.is_empty());
+        if reply.trim().is_empty() && !has_choices {
             return false;
         }
         self.summary.thread.push(ThreadMessage {
@@ -482,12 +493,27 @@ impl QuestionBoard {
             at: Some(Utc::now().to_rfc3339()),
             summary: None,
             summary_shape: None,
-            choices: None,
-            multiple: None,
+            choices: choices.filter(|c| !c.is_empty()),
+            multiple: has_choices.then_some(false),
             picked: None,
             images: Vec::new(),
         });
         true
+    }
+
+    /// Records the user's pick on a Discussion message's choice buttons.
+    pub fn pick_discussion_choice(
+        &mut self,
+        index: usize,
+        picks: Vec<String>,
+    ) -> Result<(), BoardError> {
+        let msg = self
+            .summary
+            .thread
+            .get_mut(index)
+            .ok_or(BoardError::NoChoicesOffered)?;
+        msg.picked = Some(picks);
+        Ok(())
     }
 
     /// Records the linked session's reply to an unanswered user steering message in Discussion.

@@ -53,6 +53,8 @@ pub fn render_discussion_window(
     let mut round_offsets: Vec<(usize, String)> = Vec::new();
     let mut choice_offsets: Vec<(usize, usize, String, u16, u16)> = Vec::new();
     let prefix_key = format!("ws:{ws_key}");
+    let max_choice_width = inner.width.saturating_sub(4).max(20);
+    let mut thread_idx: usize = 0;
 
     for round in &rounds {
         let r_key = format!("{prefix_key}:r{}", round.number);
@@ -70,7 +72,9 @@ pub fn render_discussion_window(
         )));
 
         if !folded {
-            for (m_idx, msg) in round.messages.iter().enumerate() {
+            for msg in &round.messages {
+                let current_thread_idx = thread_idx;
+                thread_idx += 1;
                 let who = match msg.from {
                     MessageFrom::User => "you",
                     MessageFrom::Agent => "agent",
@@ -93,28 +97,50 @@ pub fn render_discussion_window(
                     disc_lines.push(Line::from(format!("    {cont}")));
                 }
                 if let Some(ref choices) = msg.choices {
-                    let row_offset = disc_lines.len();
-                    let mut rel_x: u16 = 4;
                     let mut spans = vec![Span::raw("    ")];
+                    let mut rel_x: u16 = 4;
+                    let mut row_offset = disc_lines.len();
                     for choice in choices {
-                        let pill = format!("[{choice}]");
-                        let pw = pill.chars().count() as u16;
-                        choice_offsets.push((row_offset, m_idx, choice.clone(), rel_x, pw));
-                        rel_x = rel_x.saturating_add(pw + 1);
                         let picked = msg.picked.as_ref().is_some_and(|p| p.contains(choice));
+                        let pill = if picked {
+                            format!("[✓ {choice}]")
+                        } else {
+                            format!("[{choice}]")
+                        };
+                        let pw = pill.chars().count() as u16;
+                        if rel_x > 4 && rel_x.saturating_add(pw) > max_choice_width {
+                            disc_lines.push(Line::from(spans));
+                            spans = vec![Span::raw("    ")];
+                            rel_x = 4;
+                            row_offset = disc_lines.len();
+                        }
+                        choice_offsets.push((
+                            row_offset,
+                            current_thread_idx,
+                            choice.clone(),
+                            rel_x,
+                            pw,
+                        ));
+                        rel_x = rel_x.saturating_add(pw + 1);
                         spans.push(Span::styled(
                             pill,
                             if picked {
-                                Style::default().fg(Color::Green)
+                                Style::default()
+                                    .fg(Color::Green)
+                                    .add_modifier(Modifier::BOLD)
                             } else {
                                 Style::default().fg(Color::Cyan)
                             },
                         ));
                         spans.push(Span::raw(" "));
                     }
-                    disc_lines.push(Line::from(spans));
+                    if spans.len() > 1 {
+                        disc_lines.push(Line::from(spans));
+                    }
                 }
             }
+        } else {
+            thread_idx += round.messages.len();
         }
     }
 
@@ -124,10 +150,15 @@ pub fn render_discussion_window(
         .last()
         .is_some_and(|m| m.from == MessageFrom::User)
     {
+        let dots = match app.anim_tick % 3 {
+            0 => ".",
+            1 => "..",
+            _ => "...",
+        };
         disc_lines.push(Line::from(Span::styled(
-            "  agent: thinking…",
+            format!("  agent: Replying{dots}"),
             Style::default()
-                .fg(Color::DarkGray)
+                .fg(Color::Yellow)
                 .add_modifier(Modifier::ITALIC),
         )));
     }

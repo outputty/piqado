@@ -24,7 +24,7 @@ use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::StreamExt as _;
 use uuid::Uuid;
 
-use crate::agents::pi_rpc::{request_context_via_bridge, run_pi_rpc};
+use crate::agents::pi_rpc::{request_context_via_bridge, run_pi_rpc, DiscussionWorker};
 use crate::agents::sampling::{peer_supports_sampling, request_sampling_reply};
 use crate::agents::{AgentError, SessionContext};
 use crate::board::{
@@ -107,6 +107,8 @@ pub struct RpcResponse {
     pub error: Option<String>,
 }
 
+type WorkerSlot = Arc<Mutex<Option<DiscussionWorker>>>;
+
 #[derive(Clone)]
 pub struct DaemonState {
     pub store: BoardStore,
@@ -117,6 +119,7 @@ pub struct DaemonState {
     events: broadcast::Sender<DaemonEvent>,
     pending_context: Arc<Mutex<HashMap<String, oneshot::Sender<SessionContext>>>>,
     sampling_peers: Arc<Mutex<HashMap<String, Peer<RoleServer>>>>,
+    discussion_workers: Arc<Mutex<HashMap<String, WorkerSlot>>>,
 }
 
 impl DaemonState {
@@ -264,7 +267,9 @@ impl DaemonState {
             let _guard = state.lock.lock().await;
             if let Ok(mut record) = state.store.load_or_create(&workspace_dir) {
                 let mut board = record.to_board();
-                if board.add_discussion_reply(MessageFrom::Agent, reply_text) {
+                let (clean_text, choices) = extract_discussion_choices(&reply_text);
+                if board.add_discussion_reply_with_choices(MessageFrom::Agent, clean_text, choices)
+                {
                     record.apply_board(&board);
                     if state.store.save(&record).is_ok() {
                         emit_board_updated(&state, &record, reason);
@@ -281,18 +286,88 @@ async fn run_discussion_child(
     user_message: &str,
     pi_bin: Option<&Path>,
 ) -> Result<String, AgentError> {
-    let ctx = request_context_via_bridge(state, workspace_dir, Duration::from_secs(3))
+    let (_, key) = workspace_key(workspace_dir)?;
+    let slot = {
+        let mut map = state.discussion_workers.lock().await;
+        map.entry(key)
+            .or_insert_with(|| Arc::new(Mutex::new(None)))
+            .clone()
+    };
+    let mut guard = slot.lock().await;
+
+    // Warm path: reuse the already-booted `pi --mode rpc` process (0ms startup + prompt cache hit)
+    if let Some(worker) = guard.as_mut() {
+        if worker.is_alive() && worker.is_seeded() {
+            let followup = build_discussion_followup(state, workspace_dir, user_message).await;
+            match worker
+                .send_turn(state, &followup, &SessionContext::default())
+                .await
+            {
+                Ok(reply) => return Ok(reply),
+                Err(_) => {
+                    *guard = None;
+                }
+            }
+        } else {
+            *guard = None;
+        }
+    }
+
+    // Cold path: fetch live session context (short loopback timeout) and spawn a fresh warm worker
+    let ctx = request_context_via_bridge(state, workspace_dir, Duration::from_millis(500))
         .await
         .unwrap_or_default();
     let prompt = {
-        let _guard = state.lock.lock().await;
+        let _lock = state.lock.lock().await;
         state
             .store
             .load_or_create(workspace_dir)
             .map(|rec| build_discussion_prompt(&rec, &ctx, user_message))
             .unwrap_or_else(|_| user_message.to_string())
     };
-    run_pi_rpc(state, workspace_dir, &prompt, &ctx, pi_bin).await
+    let mut worker = DiscussionWorker::spawn(state, workspace_dir, &ctx, pi_bin)?;
+    match worker.send_turn(state, &prompt, &ctx).await {
+        Ok(reply) => {
+            *guard = Some(worker);
+            Ok(reply)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+async fn build_discussion_followup(
+    state: &DaemonState,
+    workspace_dir: &Path,
+    user_message: &str,
+) -> String {
+    let board_summary = {
+        let _lock = state.lock.lock().await;
+        state
+            .store
+            .load_or_create(workspace_dir)
+            .ok()
+            .map(|rec| format_board_questions(&rec))
+            .unwrap_or_default()
+    };
+    if board_summary.is_empty() {
+        user_message.to_string()
+    } else {
+        format!("{board_summary}\n\nNew Discussion message from user:\n{user_message}")
+    }
+}
+
+fn format_board_questions(record: &BoardRecord) -> String {
+    if record.questions.is_empty() {
+        return String::new();
+    }
+    let mut qs = String::from("Current board questions:");
+    for q in &record.questions {
+        qs.push_str(&format!("\n- {} [{:?}]: {}", q.code, q.status, q.question));
+        if let Some(ans) = &q.answer {
+            qs.push_str(&format!(" -> {ans}"));
+        }
+    }
+    qs
 }
 
 fn build_discussion_prompt(
@@ -303,7 +378,14 @@ fn build_discussion_prompt(
     let mut parts = vec![format!(
         "You are the piqado Discussion assistant for workspace `{}`.\n\
          Answer the user's message concisely and directly for the Discussion panel.\n\
-         Use the live session context, current board state, and read-only repo tools if needed. Do not modify files.",
+         You have direct access to the `mcp__piqado__*` board tools (`mcp__piqado__ask`, \
+         `mcp__piqado__revise_question`, `mcp__piqado__revise_section`, `mcp__piqado__answer_question`, \
+         `mcp__piqado__drop_question`, `mcp__piqado__reopen_question`, `mcp__piqado__write_summary`) \
+         as well as read-only repo tools (`read`, `grep`, `find`, `ls`). \
+         Use `mcp__piqado__*` tools directly whenever the user asks to add, edit, answer, or drop board items. \
+         When asking a clarifying question or offering next-step options, you may append a final line \
+         `[[choices: Option 1 | Option 2 | Option 3]]` which renders as clickable buttons that steer the conversation. \
+         Do not modify files on disk.",
         record.workspace_dir
     )];
 
@@ -317,14 +399,8 @@ fn build_discussion_prompt(
         ));
     }
 
-    if !record.questions.is_empty() {
-        let mut qs = String::from("Current board questions:");
-        for q in &record.questions {
-            qs.push_str(&format!("\n- {} [{:?}]: {}", q.code, q.status, q.question));
-            if let Some(ans) = &q.answer {
-                qs.push_str(&format!(" -> {ans}"));
-            }
-        }
+    let qs = format_board_questions(record);
+    if !qs.is_empty() {
         parts.push(qs);
     }
 
@@ -862,6 +938,26 @@ fn dispatch_rpc(
             emit_board_updated(state, &record, "section_message_added");
             Ok(serde_json::to_value(sec)?)
         }
+        "board.pick_discussion_choice" => {
+            #[derive(Deserialize)]
+            struct P {
+                #[serde(alias = "workspace")]
+                workspace_dir: PathBuf,
+                index: usize,
+                choice: String,
+            }
+            let p: P = serde_json::from_value(params)?;
+            let mut record = state.store.load_or_create(&p.workspace_dir)?;
+            let mut board = record.to_board();
+            board.pick_discussion_choice(p.index, vec![p.choice.clone()])?;
+            board.add_steer(p.choice.clone());
+            let summary = board.summary_snapshot();
+            record.apply_board(&board);
+            state.store.save(&record)?;
+            emit_board_updated(state, &record, "discussion_choice_picked");
+            state.spawn_discussion_agent(p.workspace_dir, p.choice);
+            Ok(serde_json::to_value(summary)?)
+        }
         "board.pick_choice" => {
             #[derive(Deserialize)]
             struct P {
@@ -995,6 +1091,32 @@ fn dispatch_rpc(
     }
 }
 
+/// Extracts an optional `[[choices: A | B | C]]` directive from a Discussion agent reply
+/// so the TUI renders clickable option buttons without an extra tool round-trip.
+fn extract_discussion_choices(raw: &str) -> (String, Option<Vec<String>>) {
+    let mut kept = Vec::new();
+    let mut choices: Vec<String> = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some(inner) = trimmed
+            .strip_prefix("[[choices:")
+            .and_then(|s| s.strip_suffix("]]"))
+        {
+            for opt in inner.split('|') {
+                let o = opt.trim();
+                if !o.is_empty() {
+                    choices.push(o.to_string());
+                }
+            }
+        } else {
+            kept.push(line);
+        }
+    }
+    let clean = kept.join("\n").trim().to_string();
+    let choices_opt = (!choices.is_empty()).then_some(choices);
+    (clean, choices_opt)
+}
+
 fn truncate_summary(s: &str, max_chars: usize) -> String {
     let single_line = s.replace('\n', " ");
     let trimmed = single_line.trim();
@@ -1063,6 +1185,7 @@ pub async fn run_daemon(data_dir: Option<PathBuf>, port: u16) -> Result<(), Daem
         events,
         pending_context: Arc::new(Mutex::new(HashMap::new())),
         sampling_peers: Arc::new(Mutex::new(HashMap::new())),
+        discussion_workers: Arc::new(Mutex::new(HashMap::new())),
     });
 
     let serve_res = axum::serve(listener, app)
@@ -1118,6 +1241,7 @@ pub async fn spawn_daemon_task_with_state(
         events,
         pending_context: Arc::new(Mutex::new(HashMap::new())),
         sampling_peers: Arc::new(Mutex::new(HashMap::new())),
+        discussion_workers: Arc::new(Mutex::new(HashMap::new())),
     };
     let app = build_router(state.clone());
 

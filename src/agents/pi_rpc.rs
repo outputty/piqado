@@ -3,10 +3,10 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::Command;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
-use crate::agents::{agent_model, AgentError, SessionContext};
+use crate::agents::{agent_model, discussion_model, AgentError, SessionContext};
 use crate::daemon::DaemonState;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -205,6 +205,196 @@ pub async fn run_pi_rpc(
     }
 
     final_text.ok_or_else(|| AgentError::PiRpc("pi rpc exited without final reply".into()))
+}
+
+/// Persistent warm `pi --mode rpc --no-session` worker kept per workspace so subsequent
+/// Discussion messages skip cold Node/extension startup and reuse the provider prompt cache.
+pub struct DiscussionWorker {
+    child: Child,
+    stdin: ChildStdin,
+    lines: Lines<BufReader<ChildStdout>>,
+    workspace_dir: PathBuf,
+    seeded: bool,
+}
+
+impl DiscussionWorker {
+    pub fn spawn(
+        state: &DaemonState,
+        workspace_dir: &Path,
+        ctx: &SessionContext,
+        pi_bin: Option<&Path>,
+    ) -> Result<Self, AgentError> {
+        let bin = pi_bin
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("pi"));
+        let model = discussion_model(&ctx.available_models, ctx.session_model.as_deref());
+        let mut cmd = Command::new(&bin);
+        cmd.arg("--mode")
+            .arg("rpc")
+            .arg("--no-session")
+            .arg("--exclude-tools")
+            .arg("bash,edit,write")
+            .env("PIQADO_CHILD_AGENT", "1")
+            .env("PIQADO_URL", format!("http://{}", state.addr))
+            .env("PIQADO_DATA_DIR", state.store.data_dir())
+            .env("PIQADO_TOKEN", &state.token)
+            .current_dir(workspace_dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        if let Some(ref m) = model {
+            cmd.arg("--model").arg(m);
+        }
+        let mut child = cmd.spawn().map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                AgentError::Unavailable
+            } else {
+                AgentError::Io(e)
+            }
+        })?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| AgentError::PiRpc("missing child stdin".into()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| AgentError::PiRpc("missing child stdout".into()))?;
+        Ok(Self {
+            child,
+            stdin,
+            lines: BufReader::new(stdout).lines(),
+            workspace_dir: workspace_dir.to_path_buf(),
+            seeded: false,
+        })
+    }
+
+    pub fn is_seeded(&self) -> bool {
+        self.seeded
+    }
+
+    pub fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    pub async fn send_turn(
+        &mut self,
+        state: &DaemonState,
+        prompt: &str,
+        ctx: &SessionContext,
+    ) -> Result<String, AgentError> {
+        let msg = serde_json::json!({
+            "type": "prompt",
+            "message": prompt,
+            "prompt": prompt,
+            "sessionContext": ctx,
+            "tools": [
+                "revise_question",
+                "answer_question",
+                "offer_choices",
+                "revise_section",
+                "read_questions"
+            ],
+        });
+        self.stdin.write_all(format!("{msg}\n").as_bytes()).await?;
+        self.stdin.flush().await?;
+
+        let mut final_text: Option<String> = None;
+        let mut last_assistant_text: Option<String> = None;
+
+        let read_result = tokio::time::timeout(Duration::from_secs(120), async {
+            while let Some(line) = self.lines.next_line().await? {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Ok(rpc_msg) = serde_json::from_str::<PiRpcOutput>(trimmed) {
+                    match rpc_msg {
+                        PiRpcOutput::ToolCall {
+                            id,
+                            name,
+                            arguments,
+                        } => {
+                            let result =
+                                dispatch_agent_tool(state, &self.workspace_dir, &name, arguments)
+                                    .await;
+                            let resp = match result {
+                                Ok(val) => serde_json::json!({
+                                    "type": "tool_result",
+                                    "id": id,
+                                    "ok": true,
+                                    "result": val,
+                                }),
+                                Err(err) => serde_json::json!({
+                                    "type": "tool_result",
+                                    "id": id,
+                                    "ok": false,
+                                    "error": err,
+                                }),
+                            };
+                            self.stdin.write_all(format!("{resp}\n").as_bytes()).await?;
+                            self.stdin.flush().await?;
+                        }
+                        PiRpcOutput::Final { text } => {
+                            final_text = Some(text);
+                            break;
+                        }
+                    }
+                    continue;
+                }
+
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                    match val.get("type").and_then(|v| v.as_str()) {
+                        Some("response")
+                            if val.get("command").and_then(|v| v.as_str()) == Some("prompt")
+                                && val.get("success").and_then(|v| v.as_bool()) == Some(false) =>
+                        {
+                            let err = val
+                                .get("error")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("pi prompt failed");
+                            return Err(AgentError::PiRpc(err.to_string()));
+                        }
+                        Some("message_end") | Some("turn_end") => {
+                            if let Some(text) = extract_assistant_text(val.get("message")) {
+                                last_assistant_text = Some(text);
+                            }
+                        }
+                        Some("agent_end") => {
+                            if last_assistant_text.is_none() {
+                                if let Some(messages) =
+                                    val.get("messages").and_then(|v| v.as_array())
+                                {
+                                    for m in messages.iter().rev() {
+                                        if let Some(text) = extract_assistant_text(Some(m)) {
+                                            last_assistant_text = Some(text);
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            final_text = last_assistant_text.take();
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Ok::<(), AgentError>(())
+        })
+        .await;
+
+        match read_result {
+            Ok(Ok(())) => {
+                self.seeded = true;
+                final_text
+                    .ok_or_else(|| AgentError::PiRpc("pi rpc exited without final reply".into()))
+            }
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err(AgentError::PiRpc("pi rpc timed out after 120s".to_string())),
+        }
+    }
 }
 
 fn extract_assistant_text(message: Option<&serde_json::Value>) -> Option<String> {
