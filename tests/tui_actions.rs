@@ -134,6 +134,7 @@ async fn keyboard_and_mouse_actions_update_daemon_and_preserve_drafts_on_sse() {
             serde_json::json!({
                 "workspace_dir": workspace,
                 "input": {
+                    "section": "Runtime",
                     "question": "Pick runtime?",
                     "options": [{ "label": "Tokio" }, { "label": "Async-std" }]
                 }
@@ -149,6 +150,20 @@ async fn keyboard_and_mouse_actions_update_daemon_and_preserve_drafts_on_sse() {
     )
     .unwrap();
     let mut kb_app = App::new(fresh_boards);
+    term.draw(|f| render(f, &mut kb_app)).unwrap();
+
+    // Clicking the section breadcrumb in the Question container title navigates to Section("Runtime")
+    let (sec_rect, sec_target) = kb_app.layout.breadcrumb_links[0].clone();
+    assert_eq!(sec_target, ActivePage::Section("Runtime".into()));
+    kb_app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: sec_rect.x + 1,
+        row: sec_rect.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(kb_app.active_page, ActivePage::Section("Runtime".into()));
+
+    kb_app.set_active_page(ActivePage::Question("Q1".into()));
     kb_app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
     let kb_act = kb_app
         .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))

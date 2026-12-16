@@ -1,7 +1,7 @@
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
+use ratatui::widgets::{Block, Borders, Padding, Paragraph, Wrap};
 use ratatui::Frame;
 
 use crate::board::{MessageFrom, QuestionBoard};
@@ -10,6 +10,7 @@ use crate::tui::markdown::{highlight_code, render_markdown};
 use crate::tui::{render_composer, render_scrollable_body};
 
 pub fn render_summary_page(frame: &mut Frame, area: Rect, app: &mut App, board: &QuestionBoard) {
+    app.layout.breadcrumb_links.clear();
     app.layout.option_rows.clear();
     app.layout.answer_button = None;
     app.layout.undo_button = None;
@@ -17,33 +18,61 @@ pub fn render_summary_page(frame: &mut Frame, area: Rect, app: &mut App, board: 
     app.layout.choice_buttons.clear();
     app.layout.composer_area = None;
 
+    let rounds = board.summary_rounds();
+    let mut disc_lines: Vec<Line<'static>> = Vec::new();
+    for round in &rounds {
+        disc_lines.push(Line::from(Span::styled(
+            format!("▾ Round {} (jump: #{})", round.number, round.number),
+            Style::default().fg(Color::Yellow),
+        )));
+        for msg in &round.messages {
+            let who = match msg.from {
+                MessageFrom::User => "you",
+                MessageFrom::Agent => "agent",
+                MessageFrom::Session => "session",
+            };
+            disc_lines.push(Line::from(format!("  {who}: {}", msg.text)));
+        }
+    }
+
+    let disc_h = if disc_lines.is_empty() {
+        0
+    } else {
+        ((disc_lines.len() as u16) + 2).min(10)
+    };
+
+    let mut constraints = vec![Constraint::Min(5)];
+    if disc_h > 0 {
+        constraints.push(Constraint::Length(disc_h));
+    }
+    constraints.push(Constraint::Length(3));
+
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(2), // Header + latest reply
-            Constraint::Min(4),    // TicketCards + unified Discussion feed
-            Constraint::Length(3), // Steer composer
-        ])
+        .constraints(constraints)
         .split(area);
 
     let summary = board.get_summary();
     let meta = match (&summary.after, &summary.at) {
-        (Some(after), Some(at)) => format!(" (updated after {after} at {at})"),
-        (None, Some(at)) => format!(" (updated at {at})"),
-        _ => String::new(),
+        (Some(after), Some(at)) => format!(" (updated after {after} at {at}) "),
+        (None, Some(at)) => format!(" (updated at {at}) "),
+        _ => " ".to_string(),
     };
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
+    let main_block = Block::default()
+        .title(Line::from(vec![
             Span::styled(
-                "★ Summary",
+                " ★ Summary",
                 Style::default()
                     .fg(Color::Yellow)
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(meta, Style::default().fg(Color::DarkGray)),
-        ])),
-        chunks[0],
-    );
+        ]))
+        .borders(Borders::ALL)
+        .padding(Padding::new(2, 2, 1, 0))
+        .border_style(Style::default().fg(Color::DarkGray));
+    let main_inner = main_block.inner(chunks[0]);
+    frame.render_widget(main_block, chunks[0]);
 
     let mut lines: Vec<Line<'static>> = Vec::new();
     if let Some(ref tickets) = summary.tickets {
@@ -89,45 +118,36 @@ pub fn render_summary_page(frame: &mut Frame, area: Rect, app: &mut App, board: 
         }
     } else if let Some(ref text) = summary.text {
         lines.extend(render_markdown(text, app.show_raw_mermaid));
-        lines.push(Line::from(""));
     } else {
         lines.push(Line::from(Span::styled(
             "No summary written yet.",
             Style::default().fg(Color::DarkGray),
         )));
-        lines.push(Line::from(""));
     }
 
-    // Unified Discussion feed
-    let rounds = board.summary_rounds();
-    if !rounds.is_empty() {
-        lines.push(Line::from(Span::styled(
-            "Discussion:",
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        )));
-        for round in rounds {
-            lines.push(Line::from(Span::styled(
-                format!("▾ Round {} (jump: #{})", round.number, round.number),
-                Style::default().fg(Color::Yellow),
-            )));
-            for msg in round.messages {
-                let who = match msg.from {
-                    MessageFrom::User => "you",
-                    MessageFrom::Agent => "agent",
-                    MessageFrom::Session => "session",
-                };
-                lines.push(Line::from(format!("  {who}: {}", msg.text)));
-            }
-        }
-    }
+    render_scrollable_body(frame, main_inner, app, lines);
 
-    render_scrollable_body(frame, chunks[1], app, lines);
+    let composer_area = if disc_h > 0 {
+        let disc_block = Block::default()
+            .title(" Discussion ")
+            .borders(Borders::ALL)
+            .padding(Padding::new(2, 2, 0, 0))
+            .border_style(Style::default().fg(Color::DarkGray));
+        let d_inner = disc_block.inner(chunks[1]);
+        frame.render_widget(disc_block, chunks[1]);
+        frame.render_widget(
+            Paragraph::new(disc_lines).wrap(Wrap { trim: false }),
+            d_inner,
+        );
+        chunks[2]
+    } else {
+        chunks[1]
+    };
+
     render_composer(
         frame,
-        chunks[2],
+        composer_area,
         app,
-        " Steer solution (press i to type, Enter to send) ",
+        " Steer solution (press i to type • Enter to send • Tab sidebar) ",
     );
 }

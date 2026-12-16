@@ -1,7 +1,7 @@
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
+use ratatui::widgets::{Block, Borders, Padding, Paragraph, Wrap};
 use ratatui::Frame;
 
 use crate::board::{MessageFrom, QuestionBoard, QuestionStatus};
@@ -16,6 +16,7 @@ pub fn render_section_page(
     board: &QuestionBoard,
     section_name: &str,
 ) {
+    app.layout.breadcrumb_links.clear();
     app.layout.option_rows.clear();
     app.layout.answer_button = None;
     app.layout.undo_button = None;
@@ -23,24 +24,52 @@ pub fn render_section_page(
     app.layout.choice_buttons.clear();
     app.layout.composer_area = None;
 
+    let rounds = board.section_rounds(section_name).unwrap_or_default();
+    let mut disc_lines: Vec<Line<'static>> = Vec::new();
+    for round in &rounds {
+        disc_lines.push(Line::from(Span::styled(
+            format!("▾ Round {}", round.number),
+            Style::default().fg(Color::Yellow),
+        )));
+        for msg in &round.messages {
+            let who = match msg.from {
+                MessageFrom::User => "you",
+                MessageFrom::Agent => "agent",
+                MessageFrom::Session => "session",
+            };
+            disc_lines.push(Line::from(format!("  {who}: {}", msg.text)));
+        }
+    }
+
+    let disc_h = if disc_lines.is_empty() {
+        0
+    } else {
+        ((disc_lines.len() as u16) + 2).min(10)
+    };
+
+    let mut constraints = vec![Constraint::Min(5)];
+    if disc_h > 0 {
+        constraints.push(Constraint::Length(disc_h));
+    }
+    constraints.push(Constraint::Length(3));
+
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(2), // Header
-            Constraint::Min(4),    // Preamble + questions + discussion
-            Constraint::Length(3), // Composer
-        ])
+        .constraints(constraints)
         .split(area);
 
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            format!("§ {section_name}"),
+    let main_block = Block::default()
+        .title(Line::from(Span::styled(
+            format!(" § {section_name} "),
             Style::default()
                 .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
-        ))),
-        chunks[0],
-    );
+        )))
+        .borders(Borders::ALL)
+        .padding(Padding::new(2, 2, 1, 0))
+        .border_style(Style::default().fg(Color::DarkGray));
+    let main_inner = main_block.inner(chunks[0]);
+    frame.render_widget(main_block, chunks[0]);
 
     let mut lines: Vec<Line<'static>> = Vec::new();
     if let Ok(sec) = board.section_of(section_name) {
@@ -75,37 +104,29 @@ pub fn render_section_page(
         )));
     }
 
-    if let Ok(rounds) = board.section_rounds(section_name) {
-        if !rounds.is_empty() {
-            lines.push(Line::from(""));
-            lines.push(Line::from(Span::styled(
-                "Discussion:",
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            )));
-            for round in rounds {
-                lines.push(Line::from(Span::styled(
-                    format!("▾ Round {}", round.number),
-                    Style::default().fg(Color::Yellow),
-                )));
-                for msg in round.messages {
-                    let who = match msg.from {
-                        MessageFrom::User => "you",
-                        MessageFrom::Agent => "agent",
-                        MessageFrom::Session => "session",
-                    };
-                    lines.push(Line::from(format!("  {who}: {}", msg.text)));
-                }
-            }
-        }
-    }
+    render_scrollable_body(frame, main_inner, app, lines);
 
-    render_scrollable_body(frame, chunks[1], app, lines);
+    let composer_area = if disc_h > 0 {
+        let disc_block = Block::default()
+            .title(" Discussion ")
+            .borders(Borders::ALL)
+            .padding(Padding::new(2, 2, 0, 0))
+            .border_style(Style::default().fg(Color::DarkGray));
+        let d_inner = disc_block.inner(chunks[1]);
+        frame.render_widget(disc_block, chunks[1]);
+        frame.render_widget(
+            Paragraph::new(disc_lines).wrap(Wrap { trim: false }),
+            d_inner,
+        );
+        chunks[2]
+    } else {
+        chunks[1]
+    };
+
     render_composer(
         frame,
-        chunks[2],
+        composer_area,
         app,
-        " Section discussion (press i to type, Enter to send) ",
+        " Section discussion (press i to type • Enter to send • Tab sidebar) ",
     );
 }

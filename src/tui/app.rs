@@ -92,6 +92,7 @@ pub struct LayoutAreas {
     pub hide_answered_rect: Option<Rect>,
     pub archive_rect: Option<Rect>,
     pub sidebar_items: Vec<(Rect, SidebarItem)>,
+    pub breadcrumb_links: Vec<(Rect, ActivePage)>,
     pub option_rows: Vec<(Rect, usize)>,
     pub answer_button: Option<Rect>,
     pub undo_button: Option<Rect>,
@@ -599,6 +600,14 @@ impl App {
                     SidebarItem::Question { code, .. } => ActivePage::Question(code.clone()),
                 };
                 self.set_active_page(page);
+                return None;
+            }
+        }
+
+        for (rect, page) in &self.layout.breadcrumb_links {
+            if hit(*rect) {
+                self.focus = Focus::Main;
+                self.set_active_page(page.clone());
                 return None;
             }
         }
