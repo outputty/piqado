@@ -28,6 +28,13 @@ pub enum ComposeTarget {
     Answer,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Focus {
+    Sidebar,
+    #[default]
+    Main,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum InputMode {
     #[default]
@@ -97,6 +104,8 @@ pub struct App {
     pub boards: Vec<BoardRecord>,
     pub active_workspace_idx: usize,
     pub active_page: ActivePage,
+    pub focus: Focus,
+    pub focused_option: usize,
     pub mode: InputMode,
     pub sidebar_collapsed: Option<bool>,
     pub hide_answered: bool,
@@ -125,6 +134,8 @@ impl App {
             boards,
             active_workspace_idx: 0,
             active_page,
+            focus: Focus::Main,
+            focused_option: 0,
             mode: InputMode::Browse,
             sidebar_collapsed: None,
             hide_answered,
@@ -158,8 +169,36 @@ impl App {
             self.mode = InputMode::Browse;
         }
         self.active_page = page;
+        self.focused_option = 0;
         self.scroll_offset = 0;
         self.scroll_max = 0;
+    }
+
+    fn current_question_option_count(&self) -> usize {
+        let (Some(b), ActivePage::Question(code)) = (self.current_board(), &self.active_page)
+        else {
+            return 0;
+        };
+        b.to_board().get(code).map(|q| q.options.len()).unwrap_or(0)
+    }
+
+    /// Submits currently selected options/draft, or selects & submits `focused_option` directly.
+    pub fn answer_or_submit_focused(&mut self) -> Option<TuiAction> {
+        if let (Some(b), ActivePage::Question(code)) =
+            (self.current_board().cloned(), self.active_page.clone())
+        {
+            let has_picks = !self.selected_for(&code).is_empty();
+            let has_draft = !self.current_draft().trim().is_empty();
+            if !has_picks && !has_draft {
+                let board = b.to_board();
+                if let Ok(q) = board.get(&code) {
+                    if self.focused_option < q.options.len() {
+                        self.toggle_option(q, self.focused_option);
+                    }
+                }
+            }
+        }
+        self.build_answer_action()
     }
 
     pub fn scroll_by(&mut self, delta: isize) {
@@ -418,8 +457,37 @@ impl App {
                     });
                 }
             }
-            KeyCode::Char('a') | KeyCode::Enter => {
-                return self.build_answer_action();
+            KeyCode::Tab => {
+                self.focus = match self.focus {
+                    Focus::Sidebar => Focus::Main,
+                    Focus::Main => Focus::Sidebar,
+                };
+            }
+            KeyCode::Left => {
+                self.focus = Focus::Sidebar;
+            }
+            KeyCode::Right => {
+                self.focus = Focus::Main;
+            }
+            KeyCode::Char(' ') => {
+                if let (Some(b), ActivePage::Question(code)) =
+                    (self.current_board().cloned(), self.active_page.clone())
+                {
+                    let board = b.to_board();
+                    if let Ok(q) = board.get(&code) {
+                        self.toggle_option(q, self.focused_option);
+                    }
+                }
+            }
+            KeyCode::Char('a') => {
+                return self.answer_or_submit_focused();
+            }
+            KeyCode::Enter => {
+                if self.focus == Focus::Sidebar {
+                    self.focus = Focus::Main;
+                } else {
+                    return self.answer_or_submit_focused();
+                }
             }
             KeyCode::Char('A') => {
                 if let Some(b) = self.current_board() {
@@ -434,10 +502,28 @@ impl App {
                 self.scroll_by(8);
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                self.move_sidebar(1);
+                if self.focus == Focus::Sidebar {
+                    self.move_sidebar(1);
+                } else {
+                    let count = self.current_question_option_count();
+                    if count > 0 {
+                        self.focused_option = (self.focused_option + 1) % count;
+                    } else {
+                        self.scroll_by(1);
+                    }
+                }
             }
             KeyCode::Up | KeyCode::Char('k') => {
-                self.move_sidebar(-1);
+                if self.focus == Focus::Sidebar {
+                    self.move_sidebar(-1);
+                } else {
+                    let count = self.current_question_option_count();
+                    if count > 0 {
+                        self.focused_option = (self.focused_option + count - 1) % count;
+                    } else {
+                        self.scroll_by(-1);
+                    }
+                }
             }
             KeyCode::Char(c) if ('1'..='9').contains(&c) => {
                 let idx = (c as usize) - ('1' as usize);
@@ -446,7 +532,10 @@ impl App {
                 {
                     let board = b.to_board();
                     if let Ok(q) = board.get(&code) {
-                        self.toggle_option(q, idx);
+                        if idx < q.options.len() {
+                            self.focused_option = idx;
+                            self.toggle_option(q, idx);
+                        }
                     }
                 }
             }
@@ -516,6 +605,8 @@ impl App {
 
         for &(rect, opt_idx) in &self.layout.option_rows {
             if hit(rect) {
+                self.focus = Focus::Main;
+                self.focused_option = opt_idx;
                 if let (Some(b), ActivePage::Question(code)) =
                     (self.current_board().cloned(), self.active_page.clone())
                 {

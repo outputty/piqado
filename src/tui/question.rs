@@ -5,7 +5,7 @@ use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
 use crate::board::{MessageFrom, Question, QuestionBoard, QuestionStatus};
-use crate::tui::app::App;
+use crate::tui::app::{App, Focus};
 use crate::tui::markdown::{highlight_code, render_markdown};
 use crate::tui::{render_composer, render_scrollable_body};
 
@@ -105,8 +105,15 @@ pub fn render_question_page(
                 .option_rows
                 .push((Rect::new(chunks[1].x, line_y, chunks[1].width, 1), idx));
         }
+        let is_focused =
+            app.focus == Focus::Main && !app.is_composing() && app.focused_option == idx;
+        let cursor = if is_focused { "▸" } else { " " };
         let style = if excluded.is_some() {
             Style::default().fg(Color::DarkGray)
+        } else if is_focused {
+            Style::default()
+                .fg(if selected { Color::Green } else { Color::Cyan })
+                .add_modifier(Modifier::BOLD)
         } else if selected {
             Style::default()
                 .fg(Color::Green)
@@ -115,7 +122,7 @@ pub fn render_question_page(
             Style::default().fg(Color::White)
         };
         lines.push(Line::from(Span::styled(
-            format!("  {marker} {letter}. {}{excl_note}", opt.label),
+            format!("{cursor} {marker} {letter}. {}{excl_note}", opt.label),
             style,
         )));
         if let Some(ref detail) = opt.detail {
@@ -226,9 +233,9 @@ pub fn render_question_page(
 
     // 3. Composer
     let title = if app.is_composing() {
-        " Composer (typing - Enter send, Shift+Enter newline, Esc blur) "
+        " Composer (Enter send • Shift+Enter newline • Esc back) "
     } else {
-        " Composer (i ask, n answer-notes, a/Enter answer, u undo, m mermaid) "
+        " ↑↓ select • Space toggle • Enter submit • Tab sidebar • i ask • u undo • m mermaid "
     };
     render_composer(frame, chunks[2], app, title);
 }

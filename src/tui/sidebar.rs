@@ -3,11 +3,11 @@ use std::path::Path;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::widgets::{Block, Borders, Padding, Paragraph};
 use ratatui::Frame;
 
 use crate::board::QuestionStatus;
-use crate::tui::app::{ActivePage, App, SidebarItem};
+use crate::tui::app::{ActivePage, App, Focus, SidebarItem};
 
 pub fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut App) {
     app.layout.sidebar_area = area;
@@ -16,10 +16,16 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut App) {
     app.layout.hide_answered_rect = None;
     app.layout.archive_rect = None;
 
+    let border_color = if app.focus == Focus::Sidebar {
+        Color::Cyan
+    } else {
+        Color::DarkGray
+    };
     let block = Block::default()
         .title(" piqado ")
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::DarkGray));
+        .padding(Padding::new(1, 1, 1, 0))
+        .border_style(Style::default().fg(border_color));
     let inner = block.inner(area);
     frame.render_widget(block, area);
 

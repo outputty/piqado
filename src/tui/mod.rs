@@ -17,7 +17,7 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Line;
 use ratatui::widgets::{
-    Block, Borders, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap,
+    Block, Borders, Padding, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap,
 };
 use ratatui::Frame;
 use tokio::sync::mpsc;
@@ -42,7 +42,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
     let collapsed = app.is_sidebar_collapsed(area.width);
 
-    let main_area = if collapsed {
+    let main_outer = if collapsed {
         app.layout.sidebar_area = Rect::default();
         app.layout.workspace_tabs.clear();
         app.layout.sidebar_items.clear();
@@ -50,12 +50,17 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     } else {
         let chunks = Layout::default()
             .direction(Direction::Horizontal)
-            .constraints([Constraint::Length(30), Constraint::Min(20)])
+            .constraints([Constraint::Length(32), Constraint::Min(20)])
             .split(area);
         render_sidebar(frame, chunks[0], app);
         chunks[1]
     };
 
+    let pad_h = if main_outer.width >= 50 { 3 } else { 1 };
+    let pad_v = if main_outer.height >= 16 { 1 } else { 0 };
+    let main_area = Block::default()
+        .padding(Padding::new(pad_h, pad_h, pad_v, pad_v))
+        .inner(main_outer);
     app.layout.main_area = main_area;
 
     let Some(record) = app.current_board().cloned() else {

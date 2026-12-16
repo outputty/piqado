@@ -127,6 +127,37 @@ async fn keyboard_and_mouse_actions_update_daemon_and_preserve_drafts_on_sse() {
     .unwrap();
     assert!(boards_arch[0].questions.is_empty());
 
+    // Keyboard Down -> Enter selects and submits option B directly
+    client
+        .rpc(
+            "board.ask",
+            serde_json::json!({
+                "workspace_dir": workspace,
+                "input": {
+                    "question": "Pick runtime?",
+                    "options": [{ "label": "Tokio" }, { "label": "Async-std" }]
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    let fresh_boards: Vec<BoardRecord> = serde_json::from_value(
+        client
+            .rpc("board.list", serde_json::json!({}))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let mut kb_app = App::new(fresh_boards);
+    kb_app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    let kb_act = kb_app
+        .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+        .expect("Enter should submit focused option");
+    assert!(matches!(
+        kb_act,
+        TuiAction::Answer { ref answer, .. } if answer == "B. Async-std"
+    ));
+
     let _ = shutdown.send(());
     handle.abort();
 }
