@@ -314,3 +314,112 @@ fn expanded_answers_modal_unwraps_details_and_supports_selection_and_freeform() 
     });
     assert!(!app.answers_modal_open);
 }
+
+#[test]
+fn dragging_panel_borders_resizes_sidebar_question_answers_and_action_log() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use piqado::tui::app::ResizeHandle;
+
+    let mut app = App::new(sample_records());
+    app.active_page = ActivePage::Question("Q1".into());
+    let mut term = Terminal::new(TestBackend::new(140, 36)).unwrap();
+    term.draw(|f| render(f, &mut app)).unwrap();
+
+    // 1. Drag Sidebar right border left to shrink sidebar
+    let sb_before = app.layout.sidebar_area.width;
+    let sb_handle = app
+        .layout
+        .resize_handles
+        .iter()
+        .find(|&&(_, h)| h == ResizeHandle::Sidebar)
+        .expect("sidebar resize handle should exist")
+        .0;
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: sb_handle.x,
+        row: sb_handle.y + 2,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.active_resize, Some(ResizeHandle::Sidebar));
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Drag(MouseButton::Left),
+        column: 21,
+        row: sb_handle.y + 2,
+        modifiers: KeyModifiers::NONE,
+    });
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Up(MouseButton::Left),
+        column: 21,
+        row: sb_handle.y + 2,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.active_resize, None);
+    term.draw(|f| render(f, &mut app)).unwrap();
+    assert!(app.layout.sidebar_area.width < sb_before);
+
+    // 2. Drag Question/Answers border upward to make Answers taller and Question shorter
+    let q_h_before = app.layout.question_area.unwrap().height;
+    let qa_handle = app
+        .layout
+        .resize_handles
+        .iter()
+        .find(|&&(_, h)| h == ResizeHandle::QuestionVsAnswers)
+        .expect("question/answers resize handle should exist")
+        .0;
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: qa_handle.x + 4,
+        row: qa_handle.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Drag(MouseButton::Left),
+        column: qa_handle.x + 4,
+        row: qa_handle.y.saturating_sub(5),
+        modifiers: KeyModifiers::NONE,
+    });
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Up(MouseButton::Left),
+        column: qa_handle.x + 4,
+        row: qa_handle.y.saturating_sub(5),
+        modifiers: KeyModifiers::NONE,
+    });
+    term.draw(|f| render(f, &mut app)).unwrap();
+    assert!(app.layout.question_area.unwrap().height < q_h_before);
+
+    // 3. Drag Main/ActionLog border to resize Action Log column
+    let log_w_before = app.layout.action_log_area.unwrap().width;
+    let log_handle = app
+        .layout
+        .resize_handles
+        .iter()
+        .find(|&&(_, h)| h == ResizeHandle::MainVsLogHorizontal)
+        .expect("main/log resize handle should exist")
+        .0;
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: log_handle.x,
+        row: log_handle.y + 2,
+        modifiers: KeyModifiers::NONE,
+    });
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Drag(MouseButton::Left),
+        column: log_handle.x.saturating_sub(15),
+        row: log_handle.y + 2,
+        modifiers: KeyModifiers::NONE,
+    });
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Up(MouseButton::Left),
+        column: log_handle.x.saturating_sub(15),
+        row: log_handle.y + 2,
+        modifiers: KeyModifiers::NONE,
+    });
+    term.draw(|f| render(f, &mut app)).unwrap();
+    assert!(app.layout.action_log_area.unwrap().width > log_w_before);
+
+    // 4. Pressing `=` resets panel sizes to defaults
+    app.handle_key(KeyEvent::new(KeyCode::Char('='), KeyModifiers::NONE));
+    assert_eq!(app.sidebar_width, 32);
+    assert_eq!(app.main_col_pct, 65);
+    assert_eq!(app.answers_height, None);
+}

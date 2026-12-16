@@ -34,7 +34,7 @@ use crate::board::AnswerBy;
 use crate::daemon::{ensure_daemon, DaemonClient};
 use crate::store::BoardRecord;
 use crate::tui::action_log::render_action_log;
-use crate::tui::app::{normalize_points, ActivePage, App, Focus, TuiAction};
+use crate::tui::app::{normalize_points, ActivePage, App, Focus, ResizeHandle, TuiAction};
 use crate::tui::discussion::render_discussion_window;
 use crate::tui::question::{render_answers_modal, render_question_page};
 use crate::tui::section::render_section_page;
@@ -64,6 +64,8 @@ pub fn render(frame: &mut Frame, app: &mut App) {
 
     render_workspace_header(frame, header_area, app);
 
+    app.layout.body_area = area;
+    app.layout.question_page_area = Rect::default();
     app.layout.question_area = None;
     app.layout.answers_area = None;
     app.layout.action_log_area = None;
@@ -73,6 +75,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     app.layout.answers_modal_composer_area = None;
     app.layout.composer_area = None;
     app.layout.answer_composer_area = None;
+    app.layout.resize_handles.clear();
 
     if app.zoomed && app.focus == Focus::Sidebar {
         app.layout.main_area = Rect::default();
@@ -88,11 +91,22 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         app.layout.sidebar_items.clear();
         area
     } else {
+        let max_sw = area.width.saturating_sub(30).max(16);
+        let sw = app.sidebar_width.clamp(16, max_sw);
         let chunks = Layout::default()
             .direction(Direction::Horizontal)
-            .constraints([Constraint::Length(32), Constraint::Min(20)])
+            .constraints([Constraint::Length(sw), Constraint::Min(20)])
             .split(area);
         render_sidebar(frame, chunks[0], app);
+        app.layout.resize_handles.push((
+            Rect::new(
+                chunks[0].x + chunks[0].width.saturating_sub(1),
+                area.y,
+                2,
+                area.height,
+            ),
+            ResizeHandle::Sidebar,
+        ));
         chunks[1]
     };
 
@@ -123,17 +137,41 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         }
     } else {
         let (page_area, log_area) = if workspace_area.width >= 85 {
+            let main_pct = app.main_col_pct.clamp(25, 85);
             let cols = Layout::default()
                 .direction(Direction::Horizontal)
-                .constraints([Constraint::Percentage(65), Constraint::Percentage(35)])
+                .constraints([
+                    Constraint::Percentage(main_pct),
+                    Constraint::Percentage(100 - main_pct),
+                ])
                 .split(workspace_area);
+            app.layout.resize_handles.push((
+                Rect::new(
+                    cols[0].x + cols[0].width.saturating_sub(1),
+                    workspace_area.y,
+                    2,
+                    workspace_area.height,
+                ),
+                ResizeHandle::MainVsLogHorizontal,
+            ));
             (cols[0], cols[1])
         } else {
-            let log_h = ((record.checkpoints.len() as u16) + 4).clamp(6, 10);
+            let max_lh = workspace_area.height.saturating_sub(8).max(4);
+            let default_lh = ((record.checkpoints.len() as u16) + 4).clamp(6, 10);
+            let log_h = app.action_log_height.unwrap_or(default_lh).clamp(4, max_lh);
             let rows = Layout::default()
                 .direction(Direction::Vertical)
                 .constraints([Constraint::Min(8), Constraint::Length(log_h)])
                 .split(workspace_area);
+            app.layout.resize_handles.push((
+                Rect::new(
+                    workspace_area.x,
+                    rows[0].y + rows[0].height.saturating_sub(1),
+                    workspace_area.width,
+                    2,
+                ),
+                ResizeHandle::MainVsLogVertical,
+            ));
             (rows[0], rows[1])
         };
 
@@ -145,6 +183,10 @@ pub fn render(frame: &mut Frame, app: &mut App) {
             }
         }
         render_action_log(frame, log_area, app, &record);
+    }
+
+    if let Some(handle) = app.active_resize {
+        highlight_resize_handle(frame, app, handle);
     }
 
     if app.discussion_open {
@@ -159,6 +201,30 @@ pub fn render(frame: &mut Frame, app: &mut App) {
 
     render_toolbar(frame, toolbar_area, app);
     capture_and_highlight(frame, app);
+}
+
+/// Highlights the border strip currently being dragged to resize panels.
+fn highlight_resize_handle(frame: &mut Frame, app: &App, active: ResizeHandle) {
+    let Some(&(rect, _)) = app
+        .layout
+        .resize_handles
+        .iter()
+        .find(|&&(_, h)| h == active)
+    else {
+        return;
+    };
+    let buf = frame.buffer_mut();
+    let max_x = buf.area.x + buf.area.width;
+    let max_y = buf.area.y + buf.area.height;
+    for y in rect.y..(rect.y + rect.height).min(max_y) {
+        for x in rect.x..(rect.x + rect.width).min(max_x) {
+            buf[(x, y)].set_style(
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            );
+        }
+    }
 }
 
 /// Dims the underlying frame buffer behind the Discussion modal so the background recedes cleanly.

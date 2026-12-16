@@ -5,7 +5,7 @@ use ratatui::widgets::{Block, Borders, Clear, Padding, Paragraph};
 use ratatui::Frame;
 
 use crate::board::{Question, QuestionBoard, QuestionStatus};
-use crate::tui::app::{ActivePage, App, ComposeTarget, Focus, InputMode};
+use crate::tui::app::{ActivePage, App, ComposeTarget, Focus, InputMode, ResizeHandle};
 use crate::tui::markdown::{highlight_code, render_markdown_with_width};
 use crate::tui::{
     centered_rect, render_composer, render_scrollable_body, render_scrollable_lines,
@@ -91,7 +91,7 @@ pub fn render_question_page(
     if let Some(ref ans) = q.answer {
         if selected_indices.is_empty() {
             answer_lines.push(Line::from(Span::styled(
-                format!("  Answer: {ans}"),
+                format!("Answer: {ans}"),
                 Style::default()
                     .fg(Color::Green)
                     .add_modifier(Modifier::BOLD),
@@ -100,12 +100,13 @@ pub fn render_question_page(
     }
     if let Some(ref notes) = q.notes {
         answer_lines.push(Line::from(Span::styled(
-            format!("  Notes: {notes}"),
+            format!("Notes: {notes}"),
             Style::default().fg(Color::Gray),
         )));
     }
 
     // Panel layout inside main content column: Question on top, Answers (+ freeform field) below.
+    app.layout.question_page_area = area;
     let (question_area, answers_area) = if app.zoomed {
         match app.focus {
             Focus::Question => (Some(area), None),
@@ -113,13 +114,28 @@ pub fn render_question_page(
             _ => (Some(area), None),
         }
     } else {
-        let desired_ans_h = (answer_lines.len() as u16) + input_h + 2;
-        let max_ans_h = area.height.saturating_mul(55).saturating_div(100).max(8);
-        let answers_h = desired_ans_h.min(max_ans_h).max(input_h + 3);
+        let min_ans_h = (input_h + 3).max(5);
+        let max_custom_h = area.height.saturating_sub(5).max(min_ans_h);
+        let answers_h = if let Some(custom_h) = app.answers_height {
+            custom_h.clamp(min_ans_h, max_custom_h)
+        } else {
+            let desired_ans_h = (answer_lines.len() as u16) + input_h + 2;
+            let max_ans_h = area.height.saturating_mul(55).saturating_div(100).max(8);
+            desired_ans_h.min(max_ans_h).max(min_ans_h)
+        };
         let rows = Layout::default()
             .direction(Direction::Vertical)
             .constraints([Constraint::Min(5), Constraint::Length(answers_h)])
             .split(area);
+        app.layout.resize_handles.push((
+            Rect::new(
+                rows[0].x,
+                rows[0].y + rows[0].height.saturating_sub(1),
+                rows[0].width,
+                2,
+            ),
+            ResizeHandle::QuestionVsAnswers,
+        ));
         (Some(rows[0]), Some(rows[1]))
     };
 
@@ -203,7 +219,7 @@ pub fn render_question_page(
         let answers_block = Block::default()
             .title(answers_title)
             .borders(Borders::ALL)
-            .padding(Padding::new(2, 2, 0, 0))
+            .padding(Padding::new(1, 1, 0, 0))
             .border_style(Style::default().fg(answers_border));
         let ans_inner = answers_block.inner(a_area);
         frame.render_widget(answers_block, a_area);
@@ -284,7 +300,7 @@ pub fn render_answers_modal(
                 .add_modifier(Modifier::BOLD),
         )))
         .borders(Borders::ALL)
-        .padding(Padding::new(2, 2, 1, 0))
+        .padding(Padding::new(1, 1, 1, 0))
         .border_style(Style::default().fg(Color::Cyan));
     let inner = block.inner(win);
     frame.render_widget(block, win);
