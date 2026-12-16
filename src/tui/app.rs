@@ -107,7 +107,11 @@ impl App {
         let hide_answered = boards.first().map(|b| b.hide_answered).unwrap_or(false);
         let active_page = boards
             .first()
-            .and_then(|b| b.questions.first().map(|q| ActivePage::Question(q.code.clone())))
+            .and_then(|b| {
+                b.questions
+                    .first()
+                    .map(|q| ActivePage::Question(q.code.clone()))
+            })
             .unwrap_or(ActivePage::Summary);
         Self {
             boards,
@@ -350,8 +354,7 @@ impl App {
             }
             KeyCode::Char('w') => {
                 if !self.boards.is_empty() {
-                    self.active_workspace_idx =
-                        (self.active_workspace_idx + 1) % self.boards.len();
+                    self.active_workspace_idx = (self.active_workspace_idx + 1) % self.boards.len();
                     self.active_page = ActivePage::Summary;
                     self.scroll_offset = 0;
                 }
@@ -532,8 +535,7 @@ impl App {
                 _ => false,
             })
             .unwrap_or(0);
-        let next_idx =
-            (cur_idx as isize + delta).rem_euclid(items.len() as isize) as usize;
+        let next_idx = (cur_idx as isize + delta).rem_euclid(items.len() as isize) as usize;
         self.active_page = match &items[next_idx] {
             SidebarItem::Summary => ActivePage::Summary,
             SidebarItem::Section(s) => ActivePage::Section(s.clone()),

@@ -98,9 +98,7 @@ pub async fn run_pi_rpc(
             "read_questions"
         ],
     });
-    stdin
-        .write_all(format!("{init_msg}\n").as_bytes())
-        .await?;
+    stdin.write_all(format!("{init_msg}\n").as_bytes()).await?;
     stdin.flush().await?;
 
     let mut lines = BufReader::new(stdout).lines();
@@ -133,9 +131,7 @@ pub async fn run_pi_rpc(
                             "error": err,
                         }),
                     };
-                    stdin
-                        .write_all(format!("{resp}\n").as_bytes())
-                        .await?;
+                    stdin.write_all(format!("{resp}\n").as_bytes()).await?;
                     stdin.flush().await?;
                 }
                 PiRpcOutput::Final { text } => {
@@ -188,7 +184,8 @@ async fn dispatch_agent_tool(
         }
         "answer_question" => {
             if let Some(obj) = args.as_object_mut() {
-                obj.entry("by").or_insert_with(|| serde_json::json!("agent"));
+                obj.entry("by")
+                    .or_insert_with(|| serde_json::json!("agent"));
             }
             state
                 .rpc("board.answer", args)

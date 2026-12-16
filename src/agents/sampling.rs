@@ -1,7 +1,6 @@
 #[allow(deprecated)]
 use rmcp::model::{
-    CreateMessageRequestParams, Role, SamplingContent, SamplingMessage,
-    SamplingMessageContentBlock,
+    CreateMessageRequestParams, Role, SamplingContent, SamplingMessage, SamplingMessageContentBlock,
 };
 use rmcp::service::{Peer, RoleServer};
 

@@ -95,10 +95,7 @@ async fn streamable_http_negotiates_2026_07_28_discover_listen_roots_header_and_
         .contains("Put every question to the user with `ask`"));
 
     // server/discover
-    let discovered = client
-        .discover(RequestMetaObject::default())
-        .await
-        .unwrap();
+    let discovered = client.discover(RequestMetaObject::default()).await.unwrap();
     assert!(discovered.capabilities.tools.is_some());
     assert_eq!(client.list_all_tools().await.unwrap().len(), 8);
 
@@ -121,12 +118,14 @@ async fn streamable_http_negotiates_2026_07_28_discover_listen_roots_header_and_
 
     // Workspace derived from MCP roots
     let res = client
-        .call_tool(CallToolRequestParams::new("ask").with_arguments(
-            serde_json::json!({ "question": "Roots workspace?" })
-                .as_object()
-                .unwrap()
-                .clone(),
-        ))
+        .call_tool(
+            CallToolRequestParams::new("ask").with_arguments(
+                serde_json::json!({ "question": "Roots workspace?" })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
+        )
         .await
         .unwrap();
     let txt = serde_json::to_string(&res).unwrap();
@@ -157,12 +156,14 @@ async fn streamable_http_negotiates_2026_07_28_discover_listen_roots_header_and_
         .await
         .unwrap();
     let res2 = client2
-        .call_tool(CallToolRequestParams::new("ask").with_arguments(
-            serde_json::json!({ "question": "Header workspace?" })
-                .as_object()
-                .unwrap()
-                .clone(),
-        ))
+        .call_tool(
+            CallToolRequestParams::new("ask").with_arguments(
+                serde_json::json!({ "question": "Header workspace?" })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
+        )
         .await
         .unwrap();
     let txt2 = serde_json::to_string(&res2).unwrap();
@@ -209,10 +210,7 @@ async fn stdio_shim_negotiates_2026_07_28_and_derives_workspace() {
     let info = client.peer_info().unwrap();
     assert_eq!(info.protocol_version, ProtocolVersion::V_2026_07_28);
 
-    let discovered = client
-        .discover(RequestMetaObject::default())
-        .await
-        .unwrap();
+    let discovered = client.discover(RequestMetaObject::default()).await.unwrap();
     assert!(discovered.capabilities.tools.is_some());
     assert_eq!(client.list_all_tools().await.unwrap().len(), 8);
 
@@ -220,12 +218,14 @@ async fn stdio_shim_negotiates_2026_07_28_and_derives_workspace() {
     sub.cancel().await.unwrap();
 
     let res = client
-        .call_tool(CallToolRequestParams::new("ask").with_arguments(
-            serde_json::json!({ "question": "Stdio workspace?" })
-                .as_object()
-                .unwrap()
-                .clone(),
-        ))
+        .call_tool(
+            CallToolRequestParams::new("ask").with_arguments(
+                serde_json::json!({ "question": "Stdio workspace?" })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
+        )
         .await
         .unwrap();
     assert!(serde_json::to_string(&res).unwrap().contains("Q1 asked"));

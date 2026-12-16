@@ -20,10 +20,16 @@ async fn closed_rounds_queue_serially_under_15_words_and_degrade_gracefully() {
 
     // Question Q1: Round 1 (closed) + Round 2 (latest, open)
     board
-        .add_message("Q1", ThreadMessage::new(MessageFrom::User, "which is faster?"))
+        .add_message(
+            "Q1",
+            ThreadMessage::new(MessageFrom::User, "which is faster?"),
+        )
         .unwrap();
     board
-        .add_message("Q1", ThreadMessage::new(MessageFrom::Agent, "Parquet is 4x faster."))
+        .add_message(
+            "Q1",
+            ThreadMessage::new(MessageFrom::Agent, "Parquet is 4x faster."),
+        )
         .unwrap();
     board
         .add_message("Q1", ThreadMessage::new(MessageFrom::User, "and CSV?"))
@@ -34,10 +40,16 @@ async fn closed_rounds_queue_serially_under_15_words_and_degrade_gracefully() {
         .add_section_message("Export", ThreadMessage::new(MessageFrom::User, "use utf8?"))
         .unwrap();
     board
-        .add_section_message("Export", ThreadMessage::new(MessageFrom::Agent, "Yes, UTF-8."))
+        .add_section_message(
+            "Export",
+            ThreadMessage::new(MessageFrom::Agent, "Yes, UTF-8."),
+        )
         .unwrap();
     board
-        .add_section_message("Export", ThreadMessage::new(MessageFrom::User, "delimiter?"))
+        .add_section_message(
+            "Export",
+            ThreadMessage::new(MessageFrom::User, "delimiter?"),
+        )
         .unwrap();
 
     // Summary steering: Round 1 (closed) + Round 2 (latest)
@@ -45,7 +57,11 @@ async fn closed_rounds_queue_serially_under_15_words_and_degrade_gracefully() {
     board.add_steer("Split into 2 tickets");
 
     let pending = collect_closed_rounds(&board);
-    assert_eq!(pending.len(), 3, "expected 1 closed round per target (Q1, Export, Summary)");
+    assert_eq!(
+        pending.len(),
+        3,
+        "expected 1 closed round per target (Q1, Export, Summary)"
+    );
 
     // Process serially and verify order + <=15-word clamping
     let order = Arc::new(Mutex::new(Vec::new()));
@@ -85,20 +101,18 @@ async fn closed_rounds_queue_serially_under_15_words_and_degrade_gracefully() {
     board
         .add_message("Q1", ThreadMessage::new(MessageFrom::User, "round 3"))
         .unwrap();
-    let degraded = process_closed_rounds_serially(&mut board, |_| async {
-        Err(AgentError::Unavailable)
-    })
-    .await
-    .unwrap();
+    let degraded =
+        process_closed_rounds_serially(&mut board, |_| async { Err(AgentError::Unavailable) })
+            .await
+            .unwrap();
     assert_eq!(degraded, 0);
 
     // Q&A and Summary steering continue working normally
-    board.finalize("Q1", "Parquet", None, AnswerBy::User).unwrap();
+    board
+        .finalize("Q1", "Parquet", None, AnswerBy::User)
+        .unwrap();
     board.add_steer("Final steer");
     assert_eq!(board.get("Q1").unwrap().answer.as_deref(), Some("Parquet"));
-    assert_eq!(
-        clamp_summary_words("one\ntwo   three", 2),
-        "one two"
-    );
+    assert_eq!(clamp_summary_words("one\ntwo   three", 2), "one two");
     let _ = Path::new(".");
 }

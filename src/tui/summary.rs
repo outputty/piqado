@@ -8,12 +8,7 @@ use crate::board::{MessageFrom, QuestionBoard};
 use crate::tui::app::App;
 use crate::tui::markdown::{highlight_code, render_markdown};
 
-pub fn render_summary_page(
-    frame: &mut Frame,
-    area: Rect,
-    app: &mut App,
-    board: &QuestionBoard,
-) {
+pub fn render_summary_page(frame: &mut Frame, area: Rect, app: &mut App, board: &QuestionBoard) {
     app.layout.option_rows.clear();
     app.layout.answer_button = None;
     app.layout.undo_button = None;

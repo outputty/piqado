@@ -114,10 +114,7 @@ impl BoardBackend {
                             return Err(McpError::internal_error(e.to_string(), None));
                         }
                         None => {
-                            return Err(McpError::internal_error(
-                                "daemon SSE stream closed",
-                                None,
-                            ));
+                            return Err(McpError::internal_error("daemon SSE stream closed", None));
                         }
                     }
                 }
@@ -223,9 +220,8 @@ impl ServerHandler for PiqadoMcpServer {
         _context: RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, McpError> {
         let mut res = Resource::new(QUESTIONS_SKILL_URI, "questions");
-        res.description = Some(
-            "How to ask the user with piqado's ask tool and handle answers".to_string(),
-        );
+        res.description =
+            Some("How to ask the user with piqado's ask tool and handle answers".to_string());
         res.mime_type = Some("text/markdown".to_string());
         Ok(ListResourcesResult::with_all_items(vec![res]))
     }
@@ -237,10 +233,7 @@ impl ServerHandler for PiqadoMcpServer {
     ) -> Result<ReadResourceResponse, McpError> {
         if request.uri == QUESTIONS_SKILL_URI {
             Ok(ReadResourceResponse::Complete(ReadResourceResult::new(
-                vec![ResourceContents::text(
-                    QUESTIONS_SKILL,
-                    QUESTIONS_SKILL_URI,
-                )],
+                vec![ResourceContents::text(QUESTIONS_SKILL, QUESTIONS_SKILL_URI)],
             )))
         } else {
             Err(McpError::resource_not_found(

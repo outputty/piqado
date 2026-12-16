@@ -53,10 +53,9 @@ async fn mcp_sampling_and_bridge_context_request_with_pi_rpc_callbacks() {
     fs::create_dir_all(&ws_sampling).unwrap();
     fs::create_dir_all(&ws_bridge).unwrap();
 
-    let (addr, token, state, shutdown, handle) =
-        spawn_daemon_task_with_state(data_dir.clone(), 0)
-            .await
-            .unwrap();
+    let (addr, token, state, shutdown, handle) = spawn_daemon_task_with_state(data_dir.clone(), 0)
+        .await
+        .unwrap();
     let daemon = DaemonClient::new(addr.to_string(), addr.port(), token.clone(), data_dir);
 
     // 1. MCP client advertising `sampling` -> peer.create_message
@@ -178,7 +177,8 @@ sys.stdout.flush()
             if text.contains("context_request") {
                 for line in text.lines() {
                     if let Some(json_str) = line.strip_prefix("data:") {
-                        if let Ok(evt) = serde_json::from_str::<serde_json::Value>(json_str.trim()) {
+                        if let Ok(evt) = serde_json::from_str::<serde_json::Value>(json_str.trim())
+                        {
                             if evt["kind"] == "context_request" {
                                 let req_id = evt["data"]["request_id"].as_str().unwrap();
                                 let ctx = SessionContext {

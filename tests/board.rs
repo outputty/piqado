@@ -61,7 +61,9 @@ fn sections_and_preambles() {
         Err(BoardError::WrongSection { .. })
     ));
 
-    board.revise_preamble("Export", "Updated export preamble.").unwrap();
+    board
+        .revise_preamble("Export", "Updated export preamble.")
+        .unwrap();
     assert_eq!(
         board.section_of("Export").unwrap().preamble.as_deref(),
         Some("Updated export preamble.")
@@ -331,9 +333,14 @@ fn delivery_state_machine_held_sent_reopened_dropped_and_dependents() {
     ));
 
     // Finalize Q1 -> held because Q1a and Q1b are still open
-    board.finalize("Q1", "a", Some("prefer alpha"), AnswerBy::User).unwrap();
+    board
+        .finalize("Q1", "a", Some("prefer alpha"), AnswerBy::User)
+        .unwrap();
     assert_eq!(board.get("Q1").unwrap().status, QuestionStatus::Final);
-    assert_eq!(board.get("Q1").unwrap().delivery, Some(DeliveryStatus::Held));
+    assert_eq!(
+        board.get("Q1").unwrap().delivery,
+        Some(DeliveryStatus::Held)
+    );
     assert_eq!(board.get("Q1").unwrap().answer.as_deref(), Some("A. Alpha"));
     assert_eq!(board.held_until("Q1").unwrap(), vec!["Q1a", "Q1b"]);
     assert!(board.ready_to_send("Q1").unwrap().is_empty());
@@ -352,8 +359,14 @@ fn delivery_state_machine_held_sent_reopened_dropped_and_dependents() {
     assert_eq!(ready, vec!["Q1", "Q1a"]);
 
     board.mark_sent(&ready).unwrap();
-    assert_eq!(board.get("Q1").unwrap().delivery, Some(DeliveryStatus::Sent));
-    assert_eq!(board.get("Q1a").unwrap().delivery, Some(DeliveryStatus::Sent));
+    assert_eq!(
+        board.get("Q1").unwrap().delivery,
+        Some(DeliveryStatus::Sent)
+    );
+    assert_eq!(
+        board.get("Q1a").unwrap().delivery,
+        Some(DeliveryStatus::Sent)
+    );
     assert!(board.ready_to_send("Q1").unwrap().is_empty());
 
     // Now Q2 is answerable
@@ -388,6 +401,8 @@ fn delivery_state_machine_held_sent_reopened_dropped_and_dependents() {
     assert_eq!(board.get("Q1").unwrap().answer.as_deref(), Some("A. Beta"));
 
     // Thread & rounds sanity
-    board.add_message("Q1", ThreadMessage::new(MessageFrom::User, "why?")).unwrap();
+    board
+        .add_message("Q1", ThreadMessage::new(MessageFrom::User, "why?"))
+        .unwrap();
     assert!(!board.rounds_of("Q1").unwrap().is_empty());
 }

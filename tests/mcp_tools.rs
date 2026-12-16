@@ -184,7 +184,10 @@ async fn all_8_tools_and_blocking_nonblocking_semantics() {
 
     // Wait briefly for Q2 to be created on daemon
     tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(!client_task.is_finished(), "blocking ask must remain pending");
+    assert!(
+        !client_task.is_finished(),
+        "blocking ask must remain pending"
+    );
 
     // Reconnect a new SSE client, then answer Q2 via daemon RPC
     let reconnected = reqwest::Client::new()
