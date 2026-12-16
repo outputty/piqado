@@ -1,0 +1,615 @@
+use std::convert::Infallible;
+use std::fs;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use futures::stream::{self, Stream};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use tokio::net::TcpListener;
+use tokio::sync::{broadcast, oneshot, Mutex};
+use tokio_stream::wrappers::BroadcastStream;
+use tokio_stream::StreamExt as _;
+
+use crate::board::{AnswerBy, AskInput, BoardError, TicketSummary};
+use crate::store::{default_data_dir, random_hex, write_json_atomic, BoardRecord, BoardStore, StoreError};
+
+pub const DEFAULT_PORT: u16 = 4190;
+
+#[derive(Debug, Error)]
+pub enum DaemonError {
+    #[error(transparent)]
+    Store(#[from] StoreError),
+
+    #[error(transparent)]
+    Board(#[from] BoardError),
+
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+
+    #[error("HTTP client error: {0}")]
+    Http(#[from] reqwest::Error),
+
+    #[error("daemon failed to start within timeout on {addr}")]
+    StartTimeout { addr: String },
+
+    #[error("RPC error: {0}")]
+    Rpc(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DaemonStateFile {
+    pub pid: u32,
+    pub port: u16,
+    pub addr: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HealthResponse {
+    pub status: String,
+    pub pid: u32,
+    pub port: u16,
+    pub addr: String,
+    pub workspaces: usize,
+    pub open: usize,
+    pub blocking: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DaemonEvent {
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board_id: Option<String>,
+    #[serde(default)]
+    pub data: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RpcRequest {
+    pub method: String,
+    #[serde(default)]
+    pub params: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RpcResponse {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Clone)]
+struct AppState {
+    store: BoardStore,
+    token: String,
+    addr: String,
+    port: u16,
+    lock: Arc<Mutex<()>>,
+    events: broadcast::Sender<DaemonEvent>,
+}
+
+pub fn token_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("daemon.token")
+}
+
+pub fn state_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("daemon.json")
+}
+
+/// Loads the per-user bearer token from `<data_dir>/daemon.token`, or generates a new 32-byte
+/// hex token with `0600` permissions on Unix.
+pub fn ensure_token(data_dir: &Path) -> Result<String, DaemonError> {
+    fs::create_dir_all(data_dir)?;
+    let path = token_path(data_dir);
+    if path.exists() {
+        let existing = fs::read_to_string(&path)?.trim().to_string();
+        if !existing.is_empty() {
+            set_owner_only_perms(&path)?;
+            return Ok(existing);
+        }
+    }
+    let token = random_hex(32)?;
+    let tmp = path.with_extension("token.tmp");
+    fs::write(&tmp, format!("{token}\n"))?;
+    set_owner_only_perms(&tmp)?;
+    fs::rename(&tmp, &path)?;
+    set_owner_only_perms(&path)?;
+    Ok(token)
+}
+
+#[cfg(unix)]
+fn set_owner_only_perms(path: &Path) -> Result<(), std::io::Error> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+}
+
+#[cfg(not(unix))]
+fn set_owner_only_perms(_path: &Path) -> Result<(), std::io::Error> {
+    Ok(())
+}
+
+fn build_router(state: AppState) -> Router {
+    Router::new()
+        .route("/health", get(handle_health))
+        .route("/events", get(handle_events))
+        .route("/rpc", post(handle_rpc))
+        .with_state(state)
+}
+
+fn check_bearer(headers: &HeaderMap, expected: &str) -> Result<(), StatusCode> {
+    let auth = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    let token = auth
+        .strip_prefix("Bearer ")
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    if token != expected {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    Ok(())
+}
+
+async fn handle_health(State(state): State<AppState>) -> Result<Json<HealthResponse>, StatusCode> {
+    let _guard = state.lock.lock().await;
+    let boards = state
+        .store
+        .list_boards()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let mut open = 0;
+    let mut blocking = 0;
+    for b in &boards {
+        let counts = b.to_board().count_open();
+        open += counts.open;
+        blocking += counts.blocking;
+    }
+    Ok(Json(HealthResponse {
+        status: "ok".to_string(),
+        pid: std::process::id(),
+        port: state.port,
+        addr: state.addr.clone(),
+        workspaces: boards.len(),
+        open,
+        blocking,
+    }))
+}
+
+async fn handle_events(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, StatusCode> {
+    check_bearer(&headers, &state.token)?;
+    let rx = state.events.subscribe();
+    let initial = stream::once(async {
+        let evt = DaemonEvent {
+            kind: "connected".to_string(),
+            workspace_key: None,
+            board_id: None,
+            data: serde_json::json!({}),
+        };
+        Ok(Event::default()
+            .event("connected")
+            .data(serde_json::to_string(&evt).unwrap_or_default()))
+    });
+    let live = BroadcastStream::new(rx).filter_map(|msg| match msg {
+        Ok(evt) => {
+            let data = serde_json::to_string(&evt).unwrap_or_default();
+            Some(Ok(Event::default().event(evt.kind).data(data)))
+        }
+        Err(_) => None,
+    });
+    Ok(Sse::new(initial.chain(live)).keep_alive(KeepAlive::default()))
+}
+
+async fn handle_rpc(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<RpcRequest>,
+) -> Result<Json<RpcResponse>, StatusCode> {
+    check_bearer(&headers, &state.token)?;
+    let _guard = state.lock.lock().await;
+    match dispatch_rpc(&state, &req.method, req.params) {
+        Ok(result) => Ok(Json(RpcResponse {
+            ok: true,
+            result: Some(result),
+            error: None,
+        })),
+        Err(err) => Ok(Json(RpcResponse {
+            ok: false,
+            result: None,
+            error: Some(err.to_string()),
+        })),
+    }
+}
+
+fn dispatch_rpc(
+    state: &AppState,
+    method: &str,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, DaemonError> {
+    match method {
+        "board.list" => {
+            let boards = state.store.list_boards()?;
+            Ok(serde_json::to_value(boards)?)
+        }
+        "board.get" => {
+            #[derive(Deserialize)]
+            struct P {
+                workspace_dir: PathBuf,
+            }
+            let p: P = serde_json::from_value(params)?;
+            let record = state.store.load_or_create(&p.workspace_dir)?;
+            Ok(serde_json::to_value(record)?)
+        }
+        "board.archive" => {
+            #[derive(Deserialize)]
+            struct P {
+                workspace_dir: PathBuf,
+            }
+            let p: P = serde_json::from_value(params)?;
+            let fresh = state.store.archive_board(&p.workspace_dir)?;
+            let _ = state.events.send(DaemonEvent {
+                kind: "board_archived".to_string(),
+                workspace_key: Some(fresh.workspace_key.clone()),
+                board_id: Some(fresh.board_id.clone()),
+                data: serde_json::to_value(&fresh)?,
+            });
+            Ok(serde_json::to_value(fresh)?)
+        }
+        "board.ask" => {
+            #[derive(Deserialize)]
+            struct P {
+                workspace_dir: PathBuf,
+                input: AskInput,
+            }
+            let p: P = serde_json::from_value(params)?;
+            let mut record = state.store.load_or_create(&p.workspace_dir)?;
+            let mut board = record.to_board();
+            let q = board.ask(p.input)?.clone();
+            record.apply_board(&board);
+            state.store.save(&record)?;
+            emit_board_updated(state, &record, "question_asked");
+            Ok(serde_json::to_value(q)?)
+        }
+        "board.finalize" => {
+            #[derive(Deserialize)]
+            struct P {
+                workspace_dir: PathBuf,
+                code: String,
+                answer: String,
+                #[serde(default)]
+                notes: Option<String>,
+                #[serde(default)]
+                by: AnswerBy,
+            }
+            let p: P = serde_json::from_value(params)?;
+            let mut record = state.store.load_or_create(&p.workspace_dir)?;
+            let mut board = record.to_board();
+            board.finalize(&p.code, &p.answer, p.notes.as_deref(), p.by)?;
+            let q = board.get(&p.code)?.clone();
+            record.apply_board(&board);
+            state.store.save(&record)?;
+            emit_board_updated(state, &record, "question_finalized");
+            Ok(serde_json::to_value(q)?)
+        }
+        "board.reopen" => {
+            #[derive(Deserialize)]
+            struct P {
+                workspace_dir: PathBuf,
+                code: String,
+                why: String,
+                #[serde(default = "default_reopened")]
+                what: String,
+            }
+            fn default_reopened() -> String {
+                "reopened".to_string()
+            }
+            let p: P = serde_json::from_value(params)?;
+            let mut record = state.store.load_or_create(&p.workspace_dir)?;
+            let mut board = record.to_board();
+            let reopened = board.reopen_with_dependents(&p.code, &p.why, &p.what)?;
+            record.apply_board(&board);
+            state.store.save(&record)?;
+            emit_board_updated(state, &record, "question_reopened");
+            Ok(serde_json::json!({ "reopened": reopened }))
+        }
+        "board.drop" => {
+            #[derive(Deserialize)]
+            struct P {
+                workspace_dir: PathBuf,
+                code: String,
+                why: String,
+            }
+            let p: P = serde_json::from_value(params)?;
+            let mut record = state.store.load_or_create(&p.workspace_dir)?;
+            let mut board = record.to_board();
+            board.drop_question(&p.code, &p.why)?;
+            let q = board.get(&p.code)?.clone();
+            record.apply_board(&board);
+            state.store.save(&record)?;
+            emit_board_updated(state, &record, "question_dropped");
+            Ok(serde_json::to_value(q)?)
+        }
+        "board.write_summary" => {
+            #[derive(Deserialize)]
+            struct P {
+                workspace_dir: PathBuf,
+                tickets: Vec<TicketSummary>,
+                #[serde(default)]
+                after: Option<String>,
+            }
+            let p: P = serde_json::from_value(params)?;
+            let mut record = state.store.load_or_create(&p.workspace_dir)?;
+            let mut board = record.to_board();
+            board.write_summary(p.tickets, p.after);
+            let summary = board.summary_snapshot();
+            record.apply_board(&board);
+            state.store.save(&record)?;
+            emit_board_updated(state, &record, "summary_written");
+            Ok(serde_json::to_value(summary)?)
+        }
+        other => Err(DaemonError::Rpc(format!("unknown method: {other}"))),
+    }
+}
+
+fn emit_board_updated(state: &AppState, record: &BoardRecord, reason: &str) {
+    let _ = state.events.send(DaemonEvent {
+        kind: "board_updated".to_string(),
+        workspace_key: Some(record.workspace_key.clone()),
+        board_id: Some(record.board_id.clone()),
+        data: serde_json::json!({ "reason": reason }),
+    });
+}
+
+/// Runs the daemon bound strictly to `127.0.0.1:<port>` until Ctrl+C.
+pub async fn run_daemon(data_dir: Option<PathBuf>, port: u16) -> Result<(), DaemonError> {
+    let store = BoardStore::new(data_dir)?;
+    let token = ensure_token(store.data_dir())?;
+    let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port))).await?;
+    let local_addr = listener.local_addr()?;
+    let actual_port = local_addr.port();
+    let addr_str = local_addr.to_string();
+
+    let state_file = state_path(store.data_dir());
+    write_json_atomic(
+        &state_file,
+        &DaemonStateFile {
+            pid: std::process::id(),
+            port: actual_port,
+            addr: addr_str.clone(),
+        },
+    )?;
+    set_owner_only_perms(&state_file)?;
+
+    let (events, _) = broadcast::channel(128);
+    let app = build_router(AppState {
+        store: store.clone(),
+        token,
+        addr: addr_str,
+        port: actual_port,
+        lock: Arc::new(Mutex::new(())),
+        events,
+    });
+
+    let serve_res = axum::serve(listener, app)
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await;
+
+    let _ = fs::remove_file(&state_file);
+    serve_res?;
+    Ok(())
+}
+
+/// Spawns the daemon in a background Tokio task (useful for fast, isolated integration tests).
+pub async fn spawn_daemon_task(
+    data_dir: PathBuf,
+    port: u16,
+) -> Result<(SocketAddr, String, oneshot::Sender<()>, tokio::task::JoinHandle<()>), DaemonError> {
+    let store = BoardStore::new(Some(data_dir))?;
+    let token = ensure_token(store.data_dir())?;
+    let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port))).await?;
+    let local_addr = listener.local_addr()?;
+    let actual_port = local_addr.port();
+    let addr_str = local_addr.to_string();
+
+    let state_file = state_path(store.data_dir());
+    write_json_atomic(
+        &state_file,
+        &DaemonStateFile {
+            pid: std::process::id(),
+            port: actual_port,
+            addr: addr_str.clone(),
+        },
+    )?;
+    set_owner_only_perms(&state_file)?;
+
+    let (events, _) = broadcast::channel(128);
+    let app = build_router(AppState {
+        store,
+        token: token.clone(),
+        addr: addr_str,
+        port: actual_port,
+        lock: Arc::new(Mutex::new(())),
+        events,
+    });
+
+    let (tx, rx) = oneshot::channel::<()>();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = rx.await;
+            })
+            .await;
+        let _ = fs::remove_file(&state_file);
+    });
+
+    Ok((local_addr, token, tx, handle))
+}
+
+#[derive(Debug, Clone)]
+pub struct DaemonClient {
+    pub addr: String,
+    pub port: u16,
+    pub token: String,
+    pub data_dir: PathBuf,
+    http: reqwest::Client,
+}
+
+impl DaemonClient {
+    pub fn new(addr: String, port: u16, token: String, data_dir: PathBuf) -> Self {
+        Self {
+            addr,
+            port,
+            token,
+            data_dir,
+            http: reqwest::Client::new(),
+        }
+    }
+
+    pub fn base_url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    pub async fn health(&self) -> Result<HealthResponse, DaemonError> {
+        let resp = self
+            .http
+            .get(format!("{}/health", self.base_url()))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(resp.json::<HealthResponse>().await?)
+    }
+
+    pub async fn rpc(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, DaemonError> {
+        let resp = self
+            .http
+            .post(format!("{}/rpc", self.base_url()))
+            .bearer_auth(&self.token)
+            .json(&RpcRequest {
+                method: method.to_string(),
+                params,
+            })
+            .send()
+            .await?
+            .error_for_status()?;
+        let rpc_resp: RpcResponse = resp.json().await?;
+        if rpc_resp.ok {
+            Ok(rpc_resp.result.unwrap_or(serde_json::Value::Null))
+        } else {
+            Err(DaemonError::Rpc(
+                rpc_resp.error.unwrap_or_else(|| "unknown error".into()),
+            ))
+        }
+    }
+}
+
+/// Checks if a daemon is already running for `data_dir` (or on `port`).
+pub async fn connect_running(
+    data_dir: Option<PathBuf>,
+    port: Option<u16>,
+) -> Result<Option<DaemonClient>, DaemonError> {
+    let dir = match data_dir {
+        Some(d) => d,
+        None => default_data_dir()?,
+    };
+    let state_file = state_path(&dir);
+    let target_port = if let Some(p) = port {
+        p
+    } else if state_file.exists() {
+        let raw = fs::read_to_string(&state_file)?;
+        if let Ok(state) = serde_json::from_str::<DaemonStateFile>(&raw) {
+            state.port
+        } else {
+            DEFAULT_PORT
+        }
+    } else {
+        DEFAULT_PORT
+    };
+
+    let addr = format!("127.0.0.1:{target_port}");
+    let token = if token_path(&dir).exists() {
+        fs::read_to_string(token_path(&dir))?.trim().to_string()
+    } else {
+        String::new()
+    };
+    let client = DaemonClient::new(addr, target_port, token, dir);
+    if client.health().await.is_ok() {
+        Ok(Some(client))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Connects to an already-running daemon or auto-starts `piqado daemon` detached in the background.
+pub async fn ensure_daemon(
+    data_dir: Option<PathBuf>,
+    port: Option<u16>,
+    bin_override: Option<&Path>,
+) -> Result<DaemonClient, DaemonError> {
+    let dir = match data_dir {
+        Some(d) => d,
+        None => default_data_dir()?,
+    };
+    if let Some(client) = connect_running(Some(dir.clone()), port).await? {
+        return Ok(client);
+    }
+
+    let target_port = port.unwrap_or(DEFAULT_PORT);
+    let _ = ensure_token(&dir)?;
+    let exe = match bin_override {
+        Some(p) => p.to_path_buf(),
+        None => std::env::current_exe()?,
+    };
+
+    Command::new(exe)
+        .arg("daemon")
+        .arg("--port")
+        .arg(target_port.to_string())
+        .arg("--data-dir")
+        .arg(&dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(client) = connect_running(Some(dir.clone()), Some(target_port)).await? {
+            return Ok(client);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(DaemonError::StartTimeout {
+                addr: format!("127.0.0.1:{target_port}"),
+            });
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+pub fn format_status(health: &HealthResponse) -> String {
+    format!(
+        "piqado daemon running on {} ({} workspaces, {} open)",
+        health.addr, health.workspaces, health.open
+    )
+}
