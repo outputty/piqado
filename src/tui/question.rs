@@ -114,12 +114,12 @@ pub fn render_question_page(
             _ => (Some(area), None),
         }
     } else {
-        let min_ans_h = (input_h + 6).max(8);
+        let min_ans_h = (input_h + 5).max(7);
         let max_custom_h = area.height.saturating_sub(5).max(min_ans_h);
         let answers_h = if let Some(custom_h) = app.answers_height {
             custom_h.clamp(min_ans_h, max_custom_h)
         } else {
-            let desired_ans_h = (answer_lines.len() as u16) + input_h + 5;
+            let desired_ans_h = (answer_lines.len() as u16) + input_h + 4;
             let max_ans_h = area
                 .height
                 .saturating_mul(55)
@@ -223,7 +223,7 @@ pub fn render_question_page(
         let answers_block = Block::default()
             .title(answers_title)
             .borders(Borders::ALL)
-            .padding(Padding::new(1, 1, 1, 1))
+            .padding(Padding::new(1, 1, 1, 0))
             .border_style(Style::default().fg(answers_border));
         let ans_inner = answers_block.inner(a_area);
         frame.render_widget(answers_block, a_area);
@@ -308,7 +308,7 @@ pub fn render_answers_modal(
                 .add_modifier(Modifier::BOLD),
         )))
         .borders(Borders::ALL)
-        .padding(Padding::new(1, 1, 1, 1))
+        .padding(Padding::new(1, 1, 1, 0))
         .border_style(Style::default().fg(Color::Cyan));
     let inner = block.inner(win);
     frame.render_widget(block, win);
