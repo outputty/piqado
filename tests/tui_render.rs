@@ -708,3 +708,45 @@ fn summary_before_after_padding_and_clickable_pr_urls() {
     );
     assert_eq!(sb_cell.fg, ratatui::style::Color::DarkGray);
 }
+
+#[test]
+fn discussion_options_popup_activates_first_answer_and_submits_with_arrows_enter() {
+    let mut rec = sample_records().remove(0);
+    let mut board = rec.to_board();
+    board.add_steer("ask me something");
+    board.add_discussion_reply_with_choices(
+        piqado::board::MessageFrom::Agent,
+        "Which unanswered board question would you like to focus on next?",
+        Some(vec![
+            "Answer Q1".to_string(),
+            "Answer Q3".to_string(),
+            "Drop both".to_string(),
+        ]),
+    );
+    rec.apply_board(&board);
+
+    let mut app = App::new(vec![rec]);
+    app.open_discussion();
+
+    let mut terminal = Terminal::new(TestBackend::new(120, 32)).unwrap();
+    terminal.draw(|f| render(f, &mut app)).unwrap();
+    let txt = buffer_text(&terminal);
+    assert!(txt.contains("Choose an answer"));
+    assert!(txt.contains("▸ 1. Answer Q1"));
+    assert!(txt.contains("  2. Answer Q3"));
+    assert!(txt.contains("  3. Drop both"));
+    assert_eq!(app.discussion_choice_idx, 0);
+
+    // Down selects the second option; Enter immediately submits it
+    app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    assert_eq!(app.discussion_choice_idx, 1);
+    let act = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(
+        act,
+        Some(piqado::tui::app::TuiAction::PickDiscussionChoice {
+            workspace_dir: std::path::PathBuf::from("/tmp/alpha"),
+            index: 3,
+            choice: "Answer Q3".to_string(),
+        })
+    );
+}

@@ -220,6 +220,8 @@ pub struct App {
     pub answers_modal_scroll_max: u16,
     pub discussion_scroll: u16,
     pub discussion_scroll_max: u16,
+    pub discussion_choice_idx: usize,
+    pub discussion_choice_msg_idx: Option<usize>,
     pub anim_tick: u8,
     pub action_log_scroll: u16,
     pub action_log_scroll_max: u16,
@@ -312,6 +314,8 @@ impl App {
             answers_modal_scroll_max: 0,
             discussion_scroll: 0,
             discussion_scroll_max: 0,
+            discussion_choice_idx: 0,
+            discussion_choice_msg_idx: None,
             anim_tick: 0,
             action_log_scroll: 0,
             action_log_scroll_max: 0,
@@ -832,11 +836,43 @@ impl App {
         self.project_picker_open = false;
         self.discussion_open = true;
         self.mode = InputMode::Compose(ComposeTarget::Ask);
+        self.sync_discussion_choice_selection();
     }
 
     pub fn close_discussion(&mut self) {
         self.discussion_open = false;
         self.mode = InputMode::Browse;
+    }
+
+    /// Returns `(thread_index, choices)` when the latest Discussion message is an unpicked
+    /// agent message offering option buttons.
+    pub fn active_discussion_choices(&self) -> Option<(usize, Vec<String>)> {
+        let board = self.current_board()?;
+        let last_idx = board.summary.thread.len().checked_sub(1)?;
+        let msg = board.summary.thread.get(last_idx)?;
+        if msg.from != crate::board::MessageFrom::Agent || msg.picked.is_some() {
+            return None;
+        }
+        let choices = msg.choices.as_ref().filter(|c| !c.is_empty())?;
+        Some((last_idx, choices.clone()))
+    }
+
+    /// Ensures the first option is active whenever a new unpicked Discussion choice message appears.
+    pub fn sync_discussion_choice_selection(&mut self) {
+        match self.active_discussion_choices() {
+            Some((msg_idx, choices)) => {
+                if self.discussion_choice_msg_idx != Some(msg_idx) {
+                    self.discussion_choice_msg_idx = Some(msg_idx);
+                    self.discussion_choice_idx = 0;
+                } else if self.discussion_choice_idx >= choices.len() {
+                    self.discussion_choice_idx = choices.len().saturating_sub(1);
+                }
+            }
+            None => {
+                self.discussion_choice_msg_idx = None;
+                self.discussion_choice_idx = 0;
+            }
+        }
     }
 
     /// True while the Discussion modal is open and awaiting a child-agent reply.
@@ -1467,6 +1503,58 @@ impl App {
                     }
                     None
                 }
+                KeyCode::Up if self.discussion_open => {
+                    self.sync_discussion_choice_selection();
+                    let single_line = self.current_textarea_mut().lines().len() <= 1;
+                    if single_line && self.active_discussion_choices().is_some() {
+                        self.discussion_choice_idx = self.discussion_choice_idx.saturating_sub(1);
+                        return None;
+                    }
+                    self.current_textarea_mut().input(key);
+                    None
+                }
+                KeyCode::Down if self.discussion_open => {
+                    self.sync_discussion_choice_selection();
+                    let single_line = self.current_textarea_mut().lines().len() <= 1;
+                    if single_line {
+                        if let Some((_, choices)) = self.active_discussion_choices() {
+                            self.discussion_choice_idx = (self.discussion_choice_idx + 1)
+                                .min(choices.len().saturating_sub(1));
+                            return None;
+                        }
+                    }
+                    self.current_textarea_mut().input(key);
+                    None
+                }
+                KeyCode::Char(c @ '1'..='9')
+                    if self.discussion_open
+                        && !key
+                            .modifiers
+                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
+                    self.sync_discussion_choice_selection();
+                    let empty_input = self
+                        .current_textarea_mut()
+                        .lines()
+                        .iter()
+                        .all(|l| l.trim().is_empty());
+                    if empty_input {
+                        if let (Some(b), Some((msg_idx, choices))) =
+                            (self.current_board(), self.active_discussion_choices())
+                        {
+                            let idx = (c as usize) - ('1' as usize);
+                            if let Some(choice) = choices.get(idx) {
+                                return Some(TuiAction::PickDiscussionChoice {
+                                    workspace_dir: PathBuf::from(&b.workspace_dir),
+                                    index: msg_idx,
+                                    choice: choice.clone(),
+                                });
+                            }
+                        }
+                    }
+                    self.current_textarea_mut().input(key);
+                    None
+                }
                 KeyCode::Enter
                     if key.modifiers.contains(KeyModifiers::SHIFT)
                         || key.modifiers.contains(KeyModifiers::ALT) =>
@@ -1479,6 +1567,33 @@ impl App {
                     None
                 }
                 KeyCode::Enter => {
+                    if self.discussion_open {
+                        self.sync_discussion_choice_selection();
+                        let key = self.active_composer_key();
+                        let empty_input = self
+                            .current_textarea_mut()
+                            .lines()
+                            .iter()
+                            .all(|l| l.trim().is_empty());
+                        let no_images = self
+                            .pending_images
+                            .get(&key)
+                            .is_none_or(|imgs| imgs.is_empty());
+                        if empty_input && no_images {
+                            if let (Some(b), Some((msg_idx, choices))) =
+                                (self.current_board(), self.active_discussion_choices())
+                            {
+                                let idx = self
+                                    .discussion_choice_idx
+                                    .min(choices.len().saturating_sub(1));
+                                return Some(TuiAction::PickDiscussionChoice {
+                                    workspace_dir: PathBuf::from(&b.workspace_dir),
+                                    index: msg_idx,
+                                    choice: choices[idx].clone(),
+                                });
+                            }
+                        }
+                    }
                     let action = self.submit_composer();
                     if !self.discussion_open {
                         self.mode = InputMode::Browse;
