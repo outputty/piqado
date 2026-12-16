@@ -31,8 +31,10 @@ pub enum ComposeTarget {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Focus {
     Sidebar,
+    Question,
     #[default]
-    Main,
+    Answers,
+    Discussion,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -88,6 +90,9 @@ pub enum TuiAction {
 pub struct LayoutAreas {
     pub sidebar_area: Rect,
     pub main_area: Rect,
+    pub question_area: Option<Rect>,
+    pub answers_area: Option<Rect>,
+    pub discussion_area: Option<Rect>,
     pub workspace_tabs: Vec<(Rect, usize)>,
     pub hide_answered_rect: Option<Rect>,
     pub archive_rect: Option<Rect>,
@@ -106,6 +111,7 @@ pub struct App {
     pub active_workspace_idx: usize,
     pub active_page: ActivePage,
     pub focus: Focus,
+    pub zoomed: bool,
     pub focused_option: usize,
     pub mode: InputMode,
     pub sidebar_collapsed: Option<bool>,
@@ -116,6 +122,8 @@ pub struct App {
     pub folded_rounds: HashSet<String>,
     pub scroll_offset: u16,
     pub scroll_max: u16,
+    pub discussion_scroll: u16,
+    pub discussion_scroll_max: u16,
     pub status_message: Option<String>,
     pub layout: LayoutAreas,
 }
@@ -135,7 +143,8 @@ impl App {
             boards,
             active_workspace_idx: 0,
             active_page,
-            focus: Focus::Main,
+            focus: Focus::Answers,
+            zoomed: false,
             focused_option: 0,
             mode: InputMode::Browse,
             sidebar_collapsed: None,
@@ -146,6 +155,8 @@ impl App {
             folded_rounds: HashSet::new(),
             scroll_offset: 0,
             scroll_max: 0,
+            discussion_scroll: 0,
+            discussion_scroll_max: 0,
             status_message: None,
             layout: LayoutAreas::default(),
         }
@@ -164,15 +175,67 @@ impl App {
     }
 
     pub fn set_active_page(&mut self, page: ActivePage) {
-        if !matches!(page, ActivePage::Question(_))
-            && matches!(self.mode, InputMode::Compose(ComposeTarget::Answer))
-        {
-            self.mode = InputMode::Browse;
+        if matches!(page, ActivePage::Question(_)) {
+            if self.focus == Focus::Question {
+                self.focus = Focus::Answers;
+            }
+        } else {
+            if matches!(self.mode, InputMode::Compose(ComposeTarget::Answer)) {
+                self.mode = InputMode::Browse;
+            }
+            if self.focus == Focus::Answers {
+                self.focus = Focus::Question;
+            }
         }
         self.active_page = page;
         self.focused_option = 0;
         self.scroll_offset = 0;
         self.scroll_max = 0;
+        self.discussion_scroll = 0;
+        self.discussion_scroll_max = 0;
+    }
+
+    pub fn has_discussion(&self) -> bool {
+        let Some(record) = self.current_board() else {
+            return false;
+        };
+        let board = record.to_board();
+        match &self.active_page {
+            ActivePage::Summary => !board.summary_rounds().is_empty(),
+            ActivePage::Section(sec) => !board.section_rounds(sec).unwrap_or_default().is_empty(),
+            ActivePage::Question(code) => !board.rounds_of(code).unwrap_or_default().is_empty(),
+        }
+    }
+
+    pub fn active_panels(&self) -> Vec<Focus> {
+        let mut panels = Vec::new();
+        if !self.is_sidebar_collapsed(self.layout.sidebar_area.width.max(100)) {
+            panels.push(Focus::Sidebar);
+        }
+        panels.push(Focus::Question);
+        if matches!(self.active_page, ActivePage::Question(_)) {
+            panels.push(Focus::Answers);
+        }
+        if self.has_discussion() {
+            panels.push(Focus::Discussion);
+        }
+        panels
+    }
+
+    pub fn rotate_focus(&mut self, delta: isize) {
+        let panels = self.active_panels();
+        if panels.is_empty() {
+            return;
+        }
+        let cur = panels.iter().position(|&p| p == self.focus).unwrap_or(0);
+        let next = (cur as isize + delta).rem_euclid(panels.len() as isize) as usize;
+        self.focus = panels[next];
+    }
+
+    pub fn scroll_discussion_by(&mut self, delta: isize) {
+        let next =
+            (self.discussion_scroll as isize + delta).clamp(0, self.discussion_scroll_max as isize);
+        self.discussion_scroll = next as u16;
     }
 
     fn current_question_option_count(&self) -> usize {
@@ -446,7 +509,11 @@ impl App {
                 self.enter_compose(ComposeTarget::Answer);
             }
             KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.scroll_by(-8);
+                if self.focus == Focus::Discussion {
+                    self.scroll_discussion_by(-8);
+                } else {
+                    self.scroll_by(-8);
+                }
             }
             KeyCode::Char('u') => {
                 if let (Some(b), ActivePage::Question(code)) =
@@ -459,16 +526,24 @@ impl App {
                 }
             }
             KeyCode::Tab => {
-                self.focus = match self.focus {
-                    Focus::Sidebar => Focus::Main,
-                    Focus::Main => Focus::Sidebar,
-                };
+                self.rotate_focus(1);
+            }
+            KeyCode::BackTab => {
+                self.rotate_focus(-1);
+            }
+            KeyCode::Char('z') => {
+                self.zoomed = !self.zoomed;
+            }
+            KeyCode::Esc => {
+                if self.zoomed {
+                    self.zoomed = false;
+                }
             }
             KeyCode::Left => {
-                self.focus = Focus::Sidebar;
+                self.rotate_focus(-1);
             }
             KeyCode::Right => {
-                self.focus = Focus::Main;
+                self.rotate_focus(1);
             }
             KeyCode::Char(' ') => {
                 if let (Some(b), ActivePage::Question(code)) =
@@ -483,13 +558,19 @@ impl App {
             KeyCode::Char('a') => {
                 return self.answer_or_submit_focused();
             }
-            KeyCode::Enter => {
-                if self.focus == Focus::Sidebar {
-                    self.focus = Focus::Main;
-                } else {
+            KeyCode::Enter => match self.focus {
+                Focus::Sidebar => {
+                    self.focus = if matches!(self.active_page, ActivePage::Question(_)) {
+                        Focus::Answers
+                    } else {
+                        Focus::Question
+                    };
+                }
+                Focus::Answers | Focus::Question => {
                     return self.answer_or_submit_focused();
                 }
-            }
+                Focus::Discussion => {}
+            },
             KeyCode::Char('A') => {
                 if let Some(b) = self.current_board() {
                     return Some(TuiAction::ArchiveBoard {
@@ -497,35 +578,49 @@ impl App {
                     });
                 }
             }
-            KeyCode::PageDown => self.scroll_by(8),
-            KeyCode::PageUp => self.scroll_by(-8),
-            KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.scroll_by(8);
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                if self.focus == Focus::Sidebar {
-                    self.move_sidebar(1);
+            KeyCode::PageDown => {
+                if self.focus == Focus::Discussion {
+                    self.scroll_discussion_by(8);
                 } else {
+                    self.scroll_by(8);
+                }
+            }
+            KeyCode::PageUp => {
+                if self.focus == Focus::Discussion {
+                    self.scroll_discussion_by(-8);
+                } else {
+                    self.scroll_by(-8);
+                }
+            }
+            KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if self.focus == Focus::Discussion {
+                    self.scroll_discussion_by(8);
+                } else {
+                    self.scroll_by(8);
+                }
+            }
+            KeyCode::Down | KeyCode::Char('j') => match self.focus {
+                Focus::Sidebar => self.move_sidebar(1),
+                Focus::Answers => {
                     let count = self.current_question_option_count();
                     if count > 0 {
                         self.focused_option = (self.focused_option + 1) % count;
-                    } else {
-                        self.scroll_by(1);
                     }
                 }
-            }
-            KeyCode::Up | KeyCode::Char('k') => {
-                if self.focus == Focus::Sidebar {
-                    self.move_sidebar(-1);
-                } else {
+                Focus::Discussion => self.scroll_discussion_by(1),
+                Focus::Question => self.scroll_by(1),
+            },
+            KeyCode::Up | KeyCode::Char('k') => match self.focus {
+                Focus::Sidebar => self.move_sidebar(-1),
+                Focus::Answers => {
                     let count = self.current_question_option_count();
                     if count > 0 {
                         self.focused_option = (self.focused_option + count - 1) % count;
-                    } else {
-                        self.scroll_by(-1);
                     }
                 }
-            }
+                Focus::Discussion => self.scroll_discussion_by(-1),
+                Focus::Question => self.scroll_by(-1),
+            },
             KeyCode::Char(c) if ('1'..='9').contains(&c) => {
                 let idx = (c as usize) - ('1' as usize);
                 if let (Some(b), ActivePage::Question(code)) =
@@ -606,7 +701,7 @@ impl App {
 
         for (rect, page) in &self.layout.breadcrumb_links {
             if hit(*rect) {
-                self.focus = Focus::Main;
+                self.focus = Focus::Question;
                 self.set_active_page(page.clone());
                 return None;
             }
@@ -614,7 +709,7 @@ impl App {
 
         for &(rect, opt_idx) in &self.layout.option_rows {
             if hit(rect) {
-                self.focus = Focus::Main;
+                self.focus = Focus::Answers;
                 self.focused_option = opt_idx;
                 if let (Some(b), ActivePage::Question(code)) =
                     (self.current_board().cloned(), self.active_page.clone())
@@ -674,7 +769,30 @@ impl App {
         if let Some(rect) = self.layout.composer_area {
             if hit(rect) {
                 self.enter_compose(ComposeTarget::Ask);
+                return None;
             }
+        }
+
+        if let Some(rect) = self.layout.discussion_area {
+            if hit(rect) {
+                self.focus = Focus::Discussion;
+                return None;
+            }
+        }
+        if let Some(rect) = self.layout.answers_area {
+            if hit(rect) {
+                self.focus = Focus::Answers;
+                return None;
+            }
+        }
+        if let Some(rect) = self.layout.question_area {
+            if hit(rect) {
+                self.focus = Focus::Question;
+                return None;
+            }
+        }
+        if hit(self.layout.sidebar_area) {
+            self.focus = Focus::Sidebar;
         }
 
         None

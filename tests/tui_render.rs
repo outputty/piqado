@@ -1,10 +1,11 @@
 use std::path::Path;
 
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use piqado::board::{
     AnswerBy, AskInput, MessageFrom, QuestionBoard, QuestionOption, ThreadMessage, TicketSummary,
 };
 use piqado::store::BoardRecord;
-use piqado::tui::app::{ActivePage, App};
+use piqado::tui::app::{ActivePage, App, Focus};
 use piqado::tui::render;
 use ratatui::backend::TestBackend;
 use ratatui::Terminal;
@@ -127,18 +128,38 @@ fn renders_sidebar_question_section_summary_and_narrow_autocollapse() {
     assert!(txt.contains("[Comma]"));
     assert!(txt.contains("[Tab]"));
 
+    // Wide layout puts Discussion on the right of Answers
+    let wide_ans = app.layout.answers_area.unwrap();
+    let wide_disc = app.layout.discussion_area.unwrap();
+    assert!(wide_disc.x >= wide_ans.x + wide_ans.width);
+
+    // Tab rotates through active panels and `z` zooms active panel full screen
+    assert_eq!(app.focus, Focus::Answers);
+    app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    assert_eq!(app.focus, Focus::Discussion);
+    app.handle_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE));
+    assert!(app.zoomed);
+    term.draw(|f| render(f, &mut app)).unwrap();
+    assert_eq!(app.layout.discussion_area.unwrap().width, 120);
+    assert!(app.layout.question_area.is_none());
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(!app.zoomed);
+
     // Hide answered hides Q1a (which is final)
     app.hide_answered = true;
     term.draw(|f| render(f, &mut app)).unwrap();
     let txt_hidden = buffer_text(&term);
     assert!(!txt_hidden.contains("Q1a"));
 
-    // Narrow render (< 80 cols) auto-collapses sidebar
+    // Narrow render (< 80 cols) auto-collapses sidebar and moves Discussion below Answers
     let mut narrow = Terminal::new(TestBackend::new(60, 25)).unwrap();
     narrow.draw(|f| render(f, &mut app)).unwrap();
     let txt_narrow = buffer_text(&narrow);
     assert!(!txt_narrow.contains("Hide answered"));
     assert!(txt_narrow.contains("Export > Q1"));
+    let narrow_ans = app.layout.answers_area.unwrap();
+    let narrow_disc = app.layout.discussion_area.unwrap();
+    assert!(narrow_disc.y >= narrow_ans.y + narrow_ans.height);
 
     // Section page
     app.active_page = ActivePage::Section("Export".into());
