@@ -34,7 +34,7 @@ pub enum Focus {
     Question,
     #[default]
     Answers,
-    Discussion,
+    ActionLog,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -86,7 +86,22 @@ pub enum TuiAction {
         workspace_dir: PathBuf,
         hide: bool,
     },
+    RevertCheckpoint {
+        workspace_dir: PathBuf,
+        seq: i32,
+    },
+    SendPlan {
+        workspace_dir: PathBuf,
+    },
+    CopyText(String),
     Quit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextSelection {
+    pub start: (u16, u16),
+    pub end: (u16, u16),
+    pub bounds: Rect,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -95,8 +110,10 @@ pub struct LayoutAreas {
     pub main_area: Rect,
     pub question_area: Option<Rect>,
     pub answers_area: Option<Rect>,
-    pub discussion_area: Option<Rect>,
+    pub action_log_area: Option<Rect>,
+    pub discussion_window_area: Option<Rect>,
     pub workspace_tabs: Vec<(Rect, usize)>,
+    pub send_plan_button: Option<Rect>,
     pub hide_answered_rect: Option<Rect>,
     pub archive_rect: Option<Rect>,
     pub sidebar_items: Vec<(Rect, SidebarItem)>,
@@ -104,6 +121,9 @@ pub struct LayoutAreas {
     pub option_rows: Vec<(Rect, usize)>,
     pub answer_button: Option<Rect>,
     pub undo_button: Option<Rect>,
+    pub answer_composer_area: Option<Rect>,
+    pub checkpoint_rows: Vec<(Rect, i32)>,
+    pub revert_button: Option<Rect>,
     pub round_headers: Vec<(Rect, String)>,
     pub choice_buttons: Vec<(Rect, usize, String)>,
     pub composer_area: Option<Rect>,
@@ -115,7 +135,9 @@ pub struct App {
     pub active_page: ActivePage,
     pub focus: Focus,
     pub zoomed: bool,
+    pub discussion_open: bool,
     pub focused_option: usize,
+    pub selected_checkpoint: usize,
     pub mode: InputMode,
     pub sidebar_collapsed: Option<bool>,
     pub hide_answered: bool,
@@ -131,8 +153,13 @@ pub struct App {
     pub answers_scroll_max: u16,
     pub discussion_scroll: u16,
     pub discussion_scroll_max: u16,
+    pub action_log_scroll: u16,
+    pub action_log_scroll_max: u16,
     pub sidebar_scroll: u16,
     pub sidebar_scroll_max: u16,
+    pub drag_anchor: Option<(u16, u16)>,
+    pub selection: Option<TextSelection>,
+    pub last_screen: Vec<Vec<char>>,
     pub status_message: Option<String>,
     pub layout: LayoutAreas,
 }
@@ -148,13 +175,19 @@ impl App {
                     .map(|q| ActivePage::Question(q.code.clone()))
             })
             .unwrap_or(ActivePage::Summary);
+        let selected_checkpoint = boards
+            .first()
+            .map(|b| b.checkpoints.len().saturating_sub(1))
+            .unwrap_or(0);
         Self {
             boards,
             active_workspace_idx: 0,
             active_page,
             focus: Focus::Answers,
             zoomed: false,
+            discussion_open: false,
             focused_option: 0,
+            selected_checkpoint,
             mode: InputMode::Browse,
             sidebar_collapsed: None,
             hide_answered,
@@ -170,8 +203,13 @@ impl App {
             answers_scroll_max: 0,
             discussion_scroll: 0,
             discussion_scroll_max: 0,
+            action_log_scroll: 0,
+            action_log_scroll_max: 0,
             sidebar_scroll: 0,
             sidebar_scroll_max: 0,
+            drag_anchor: None,
+            selection: None,
+            last_screen: Vec::new(),
             status_message: None,
             layout: LayoutAreas::default(),
         }
@@ -223,27 +261,29 @@ impl App {
         }
     }
 
-    /// Scrolls whichever panel currently has focus (works for Sidebar, Question, Answers, Discussion).
+    /// Scrolls whichever panel currently has focus (works for Sidebar, Question, Answers, ActionLog, or Discussion window).
     pub fn scroll_active_panel(&mut self, delta: isize) {
+        if self.discussion_open {
+            self.scroll_discussion_by(delta);
+            return;
+        }
         let (off, max) = match self.focus {
             Focus::Sidebar => (&mut self.sidebar_scroll, self.sidebar_scroll_max),
             Focus::Question => (&mut self.scroll_offset, self.scroll_max),
             Focus::Answers => (&mut self.answers_scroll, self.answers_scroll_max),
-            Focus::Discussion => (&mut self.discussion_scroll, self.discussion_scroll_max),
+            Focus::ActionLog => (&mut self.action_log_scroll, self.action_log_scroll_max),
         };
         *off = (*off as isize + delta).clamp(0, max as isize) as u16;
     }
 
-    pub fn has_discussion(&self) -> bool {
-        let Some(record) = self.current_board() else {
-            return false;
-        };
-        let board = record.to_board();
-        match &self.active_page {
-            ActivePage::Summary => !board.summary_rounds().is_empty(),
-            ActivePage::Section(sec) => !board.section_rounds(sec).unwrap_or_default().is_empty(),
-            ActivePage::Question(code) => !board.rounds_of(code).unwrap_or_default().is_empty(),
-        }
+    pub fn open_discussion(&mut self) {
+        self.discussion_open = true;
+        self.mode = InputMode::Compose(ComposeTarget::Ask);
+    }
+
+    pub fn close_discussion(&mut self) {
+        self.discussion_open = false;
+        self.mode = InputMode::Browse;
     }
 
     pub fn active_panels(&self) -> Vec<Focus> {
@@ -255,13 +295,21 @@ impl App {
         if matches!(self.active_page, ActivePage::Question(_)) {
             panels.push(Focus::Answers);
         }
-        panels.push(Focus::Discussion);
+        panels.push(Focus::ActionLog);
         panels
     }
 
-    pub fn current_images(&self) -> &[ImageAttachment] {
+    pub fn images_for(&self, key: &str) -> &[ImageAttachment] {
         self.pending_images
-            .get(&self.page_key())
+            .get(key)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub fn current_images(&self) -> &[ImageAttachment] {
+        let key = self.active_composer_key();
+        self.pending_images
+            .get(&key)
             .map(Vec::as_slice)
             .unwrap_or(&[])
     }
@@ -270,20 +318,29 @@ impl App {
     /// Image file paths are attached as base64 `ImageAttachment`s; plain text is inserted into the input.
     pub fn handle_paste(&mut self, text: String) {
         let mut attached = 0usize;
+        let mut imgs = Vec::new();
         for candidate in parse_dropped_paths(&text) {
             if let Some(img) = ImageAttachment::from_path(&candidate) {
-                let key = self.page_key();
-                self.pending_images.entry(key).or_default().push(img);
+                imgs.push(img);
                 attached += 1;
             }
         }
         if attached > 0 {
-            self.focus = Focus::Discussion;
-            self.enter_compose(ComposeTarget::Ask);
+            if !self.discussion_open {
+                self.open_discussion();
+            }
+            let key = self.discussion_draft_key();
+            self.pending_images.entry(key).or_default().extend(imgs);
             self.status_message = Some(format!("Attached {attached} image(s)"));
         } else {
-            self.focus = Focus::Discussion;
-            self.enter_compose(ComposeTarget::Ask);
+            if !self.is_composing() {
+                if matches!(self.active_page, ActivePage::Question(_)) && !self.discussion_open {
+                    self.focus = Focus::Answers;
+                    self.enter_compose(ComposeTarget::Answer);
+                } else {
+                    self.open_discussion();
+                }
+            }
             self.current_textarea_mut().insert_str(&text);
         }
     }
@@ -339,6 +396,10 @@ impl App {
     /// Updates boards from SSE without losing per-page composer drafts, selections, or active page.
     pub fn apply_boards(&mut self, boards: Vec<BoardRecord>) {
         let prev_key = self.current_board().map(|b| b.workspace_key.clone());
+        let prev_cp_len = self
+            .current_board()
+            .map(|b| b.checkpoints.len())
+            .unwrap_or(0);
         self.boards = boards;
         if let Some(key) = prev_key {
             if let Some(idx) = self.boards.iter().position(|b| b.workspace_key == key) {
@@ -347,8 +408,16 @@ impl App {
                 self.active_workspace_idx = 0;
             }
         }
-        if let Some(b) = self.current_board() {
-            self.hide_answered = b.hide_answered;
+        if let Some((hide, cp_len)) = self
+            .current_board()
+            .map(|b| (b.hide_answered, b.checkpoints.len()))
+        {
+            self.hide_answered = hide;
+            if cp_len != prev_cp_len {
+                self.selected_checkpoint = cp_len.saturating_sub(1);
+            } else if cp_len > 0 && self.selected_checkpoint >= cp_len {
+                self.selected_checkpoint = cp_len - 1;
+            }
         }
     }
 
@@ -373,26 +442,60 @@ impl App {
         format!("{ws}:{page}")
     }
 
-    pub fn current_draft(&self) -> String {
+    pub fn answer_draft_key(&self) -> String {
+        format!("{}:answer", self.page_key())
+    }
+
+    pub fn discussion_draft_key(&self) -> String {
+        format!("{}:discussion", self.page_key())
+    }
+
+    pub fn active_composer_key(&self) -> String {
+        if self.discussion_open
+            || matches!(self.mode, InputMode::Compose(ComposeTarget::Ask))
+            || !matches!(self.active_page, ActivePage::Question(_))
+        {
+            self.discussion_draft_key()
+        } else {
+            self.answer_draft_key()
+        }
+    }
+
+    pub fn draft_for(&self, key: &str) -> String {
         self.drafts
-            .get(&self.page_key())
+            .get(key)
             .map(|ta| ta.lines().join("\n"))
             .unwrap_or_default()
     }
 
+    pub fn current_draft(&self) -> String {
+        let key = self.active_composer_key();
+        self.draft_for(&key)
+    }
+
+    pub fn textarea_mut_for(&mut self, key: &str) -> &mut TextArea<'static> {
+        self.drafts.entry(key.to_string()).or_default()
+    }
+
     pub fn current_textarea_mut(&mut self) -> &mut TextArea<'static> {
-        let key = self.page_key();
+        let key = self.active_composer_key();
         self.drafts.entry(key).or_default()
     }
 
-    /// Dynamic height (including borders) for the multiline discussion/steering input box.
-    pub fn composer_height(&self) -> u16 {
+    /// Dynamic height (including 2 border rows) for a multiline input box:
+    /// expands 1..=5 content lines (height 3..=7), then scrolls internally.
+    pub fn composer_height_for(&self, key: &str) -> u16 {
         let lines = self
             .drafts
-            .get(&self.page_key())
+            .get(key)
             .map(|ta| ta.lines().len() as u16)
             .unwrap_or(1);
         (lines + 2).clamp(3, 7)
+    }
+
+    pub fn composer_height(&self) -> u16 {
+        let key = self.active_composer_key();
+        self.composer_height_for(&key)
     }
 
     pub fn visible_sidebar_items(&self) -> Vec<SidebarItem> {
@@ -472,7 +575,8 @@ impl App {
         let board = record.to_board();
         let _q = board.get(code).ok()?;
         let picks = self.selected_for(code).to_vec();
-        let draft = self.current_draft().trim().to_string();
+        let ans_key = self.answer_draft_key();
+        let draft = self.draft_for(&ans_key).trim().to_string();
 
         let (answer, notes) = if !picks.is_empty() {
             let ans = board.choice_answer(code, &picks).ok()?;
@@ -484,7 +588,7 @@ impl App {
             return None;
         };
 
-        self.drafts.remove(&self.page_key());
+        self.drafts.remove(&ans_key);
         self.selected_options.remove(code);
 
         Some(TuiAction::Answer {
@@ -496,11 +600,11 @@ impl App {
     }
 
     pub fn submit_composer(&mut self) -> Option<TuiAction> {
-        if matches!(self.mode, InputMode::Compose(ComposeTarget::Answer)) {
+        if matches!(self.mode, InputMode::Compose(ComposeTarget::Answer)) && !self.discussion_open {
             return self.build_answer_action();
         }
-        let mut text = self.current_draft().trim().to_string();
-        let key = self.page_key();
+        let key = self.discussion_draft_key();
+        let mut text = self.draft_for(&key).trim().to_string();
         let mut images = self.pending_images.remove(&key).unwrap_or_default();
 
         // Fallback for terminals without bracketed paste: if the entire input is an image path, attach it.
@@ -548,20 +652,153 @@ impl App {
         }
     }
 
+    fn revert_selected_checkpoint(&self) -> Option<TuiAction> {
+        let b = self.current_board()?;
+        let cp = b.checkpoints.get(self.selected_checkpoint)?;
+        Some(TuiAction::RevertCheckpoint {
+            workspace_dir: PathBuf::from(&b.workspace_dir),
+            seq: cp.seq,
+        })
+    }
+
+    fn send_plan_action(&self) -> Option<TuiAction> {
+        let b = self.current_board()?;
+        Some(TuiAction::SendPlan {
+            workspace_dir: PathBuf::from(&b.workspace_dir),
+        })
+    }
+
+    fn container_inner_at(&self, x: u16, y: u16) -> Option<Rect> {
+        let hit = |r: Rect| x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height;
+        let candidates: Vec<Rect> = if self.discussion_open {
+            self.layout.discussion_window_area.into_iter().collect()
+        } else {
+            let mut v = Vec::new();
+            if let Some(r) = self.layout.question_area {
+                v.push(r);
+            }
+            if let Some(r) = self.layout.answers_area {
+                v.push(r);
+            }
+            if let Some(r) = self.layout.action_log_area {
+                v.push(r);
+            }
+            if self.layout.sidebar_area.width > 0 && self.layout.sidebar_area.height > 0 {
+                v.push(self.layout.sidebar_area);
+            }
+            v
+        };
+        candidates.into_iter().find(|&r| hit(r)).map(inset_border)
+    }
+
+    pub fn active_container_inner(&self) -> Option<Rect> {
+        let outer = if self.discussion_open {
+            self.layout.discussion_window_area
+        } else {
+            match self.focus {
+                Focus::Sidebar => Some(self.layout.sidebar_area),
+                Focus::Question => self.layout.question_area,
+                Focus::Answers => self.layout.answers_area,
+                Focus::ActionLog => self.layout.action_log_area,
+            }
+        }?;
+        (outer.width > 2 && outer.height > 2).then(|| inset_border(outer))
+    }
+
+    pub fn extract_selection_text(&self, sel: TextSelection) -> String {
+        let ((sx, sy), (ex, ey)) = normalize_points(sel.start, sel.end);
+        let b = sel.bounds;
+        let min_y = sy.max(b.y);
+        let max_y = ey.min(b.y + b.height.saturating_sub(1));
+        let mut out = Vec::new();
+        for row in min_y..=max_y {
+            let Some(line) = self.last_screen.get(row as usize) else {
+                continue;
+            };
+            let c_start = if row == min_y { sx.max(b.x) } else { b.x };
+            let c_end = if row == max_y {
+                ex.min(b.x + b.width.saturating_sub(1))
+            } else {
+                b.x + b.width.saturating_sub(1)
+            };
+            if c_start <= c_end && (c_start as usize) < line.len() {
+                let end_idx = (c_end as usize + 1).min(line.len());
+                let slice: String = line[c_start as usize..end_idx].iter().collect();
+                out.push(slice.trim_end().to_string());
+            }
+        }
+        out.join("\n").trim().to_string()
+    }
+
+    pub fn copy_active_container(&mut self) -> Option<TuiAction> {
+        let inner = self.active_container_inner()?;
+        if inner.width == 0 || inner.height == 0 {
+            return None;
+        }
+        let sel = TextSelection {
+            start: (inner.x, inner.y),
+            end: (
+                inner.x + inner.width.saturating_sub(1),
+                inner.y + inner.height.saturating_sub(1),
+            ),
+            bounds: inner,
+        };
+        let text = self.extract_selection_text(sel);
+        if text.is_empty() {
+            return None;
+        }
+        self.status_message = Some(format!(
+            "Copied {} chars to clipboard",
+            text.chars().count()
+        ));
+        Some(TuiAction::CopyText(text))
+    }
+
     pub fn handle_key(&mut self, key: KeyEvent) -> Option<TuiAction> {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             return Some(TuiAction::Quit);
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('s') {
+            return self.send_plan_action();
         }
 
         match &self.mode {
             InputMode::Compose(_) => match key.code {
                 KeyCode::Esc => {
-                    self.mode = InputMode::Browse;
+                    if self.discussion_open {
+                        self.close_discussion();
+                    } else {
+                        self.mode = InputMode::Browse;
+                    }
                     None
                 }
                 KeyCode::Char('x') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    let key = self.page_key();
+                    let key = self.active_composer_key();
                     self.pending_images.remove(&key);
+                    None
+                }
+                KeyCode::PageDown => {
+                    if self.discussion_open {
+                        self.scroll_discussion_by(6);
+                    }
+                    None
+                }
+                KeyCode::PageUp => {
+                    if self.discussion_open {
+                        self.scroll_discussion_by(-6);
+                    }
+                    None
+                }
+                KeyCode::Down if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                    if self.discussion_open {
+                        self.scroll_discussion_by(2);
+                    }
+                    None
+                }
+                KeyCode::Up if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                    if self.discussion_open {
+                        self.scroll_discussion_by(-2);
+                    }
                     None
                 }
                 KeyCode::Enter
@@ -577,7 +814,9 @@ impl App {
                 }
                 KeyCode::Enter => {
                     let action = self.submit_composer();
-                    self.mode = InputMode::Browse;
+                    if !self.discussion_open {
+                        self.mode = InputMode::Browse;
+                    }
                     action
                 }
                 _ => {
@@ -592,6 +831,8 @@ impl App {
     fn handle_browse_key(&mut self, key: KeyEvent) -> Option<TuiAction> {
         match key.code {
             KeyCode::Char('q') => return Some(TuiAction::Quit),
+            KeyCode::Char('S') => return self.send_plan_action(),
+            KeyCode::Char('y') => return self.copy_active_container(),
             KeyCode::Char('m') => {
                 self.show_raw_mermaid = !self.show_raw_mermaid;
             }
@@ -615,11 +856,16 @@ impl App {
                 }
             }
             KeyCode::Char('i') | KeyCode::Char('/') => {
-                self.focus = Focus::Discussion;
-                self.enter_compose(ComposeTarget::Ask);
+                self.open_discussion();
             }
             KeyCode::Char('n') => {
-                self.enter_compose(ComposeTarget::Answer);
+                if matches!(self.active_page, ActivePage::Question(_)) {
+                    self.focus = Focus::Answers;
+                    self.enter_compose(ComposeTarget::Answer);
+                }
+            }
+            KeyCode::Char('r') if self.focus == Focus::ActionLog => {
+                return self.revert_selected_checkpoint();
             }
             KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.scroll_active_panel(-8);
@@ -644,7 +890,9 @@ impl App {
                 self.zoomed = !self.zoomed;
             }
             KeyCode::Esc => {
-                if self.zoomed {
+                if self.discussion_open {
+                    self.close_discussion();
+                } else if self.zoomed {
                     self.zoomed = false;
                 }
             }
@@ -678,8 +926,8 @@ impl App {
                 Focus::Answers | Focus::Question => {
                     return self.answer_or_submit_focused();
                 }
-                Focus::Discussion => {
-                    self.enter_compose(ComposeTarget::Ask);
+                Focus::ActionLog => {
+                    return self.revert_selected_checkpoint();
                 }
             },
             KeyCode::Char('A') => {
@@ -713,7 +961,15 @@ impl App {
                         self.focused_option = (self.focused_option + 1) % count;
                     }
                 }
-                Focus::Discussion => self.scroll_discussion_by(1),
+                Focus::ActionLog => {
+                    let count = self
+                        .current_board()
+                        .map(|b| b.checkpoints.len())
+                        .unwrap_or(0);
+                    if count > 0 {
+                        self.selected_checkpoint = (self.selected_checkpoint + 1) % count;
+                    }
+                }
                 Focus::Question => self.scroll_by(1),
             },
             KeyCode::Up | KeyCode::Char('k') => match self.focus {
@@ -724,7 +980,15 @@ impl App {
                         self.focused_option = (self.focused_option + count - 1) % count;
                     }
                 }
-                Focus::Discussion => self.scroll_discussion_by(-1),
+                Focus::ActionLog => {
+                    let count = self
+                        .current_board()
+                        .map(|b| b.checkpoints.len())
+                        .unwrap_or(0);
+                    if count > 0 {
+                        self.selected_checkpoint = (self.selected_checkpoint + count - 1) % count;
+                    }
+                }
                 Focus::Question => self.scroll_by(-1),
             },
             KeyCode::Char(c) if ('1'..='9').contains(&c) => {
@@ -756,12 +1020,88 @@ impl App {
                 self.scroll_active_panel(-3);
                 return None;
             }
-            MouseEventKind::Down(MouseButton::Left) => {}
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if let Some(anchor) = self.drag_anchor {
+                    if let Some(bounds) = self.container_inner_at(anchor.0, anchor.1) {
+                        let clamped_start = clamp_to_rect(anchor, bounds);
+                        let clamped_end = clamp_to_rect((mouse.column, mouse.row), bounds);
+                        self.selection = Some(TextSelection {
+                            start: clamped_start,
+                            end: clamped_end,
+                            bounds,
+                        });
+                    }
+                }
+                return None;
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                self.drag_anchor = None;
+                if let Some(sel) = self.selection.take() {
+                    if sel.start != sel.end {
+                        let text = self.extract_selection_text(sel);
+                        if !text.is_empty() {
+                            self.status_message = Some(format!(
+                                "Copied {} chars to clipboard",
+                                text.chars().count()
+                            ));
+                            return Some(TuiAction::CopyText(text));
+                        }
+                    }
+                }
+                return None;
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.drag_anchor = Some((mouse.column, mouse.row));
+                self.selection = None;
+            }
             _ => return None,
         }
         let x = mouse.column;
         let y = mouse.row;
         let hit = |r: Rect| x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height;
+
+        if self.discussion_open {
+            if let Some(win) = self.layout.discussion_window_area {
+                if !hit(win) {
+                    self.close_discussion();
+                    return None;
+                }
+            }
+            for (rect, round_key) in &self.layout.round_headers {
+                if hit(*rect) {
+                    if !self.folded_rounds.remove(round_key) {
+                        self.folded_rounds.insert(round_key.clone());
+                    }
+                    return None;
+                }
+            }
+            for (rect, msg_idx, choice) in &self.layout.choice_buttons {
+                if hit(*rect) {
+                    if let (Some(b), ActivePage::Question(code)) =
+                        (self.current_board(), &self.active_page)
+                    {
+                        return Some(TuiAction::PickChoice {
+                            workspace_dir: PathBuf::from(&b.workspace_dir),
+                            code: code.clone(),
+                            index: *msg_idx,
+                            picks: vec![choice.clone()],
+                        });
+                    }
+                }
+            }
+            if let Some(rect) = self.layout.composer_area {
+                if hit(rect) {
+                    self.mode = InputMode::Compose(ComposeTarget::Ask);
+                }
+            }
+            return None;
+        }
+
+        if let Some(rect) = self.layout.send_plan_button {
+            if hit(rect) {
+                return self.send_plan_action();
+            }
+        }
 
         for &(rect, ws_idx) in &self.layout.workspace_tabs {
             if hit(rect) {
@@ -848,40 +1188,32 @@ impl App {
             }
         }
 
-        for (rect, round_key) in &self.layout.round_headers {
-            if hit(*rect) {
-                if !self.folded_rounds.remove(round_key) {
-                    self.folded_rounds.insert(round_key.clone());
-                }
+        if let Some(rect) = self.layout.answer_composer_area {
+            if hit(rect) {
+                self.focus = Focus::Answers;
+                self.enter_compose(ComposeTarget::Answer);
                 return None;
             }
         }
 
-        for (rect, msg_idx, choice) in &self.layout.choice_buttons {
-            if hit(*rect) {
-                if let (Some(b), ActivePage::Question(code)) =
-                    (self.current_board(), &self.active_page)
-                {
-                    return Some(TuiAction::PickChoice {
-                        workspace_dir: PathBuf::from(&b.workspace_dir),
-                        code: code.clone(),
-                        index: *msg_idx,
-                        picks: vec![choice.clone()],
-                    });
-                }
+        if let Some(rect) = self.layout.revert_button {
+            if hit(rect) {
+                self.focus = Focus::ActionLog;
+                return self.revert_selected_checkpoint();
             }
         }
 
-        if let Some(rect) = self.layout.composer_area {
+        for (idx, &(rect, _seq)) in self.layout.checkpoint_rows.iter().enumerate() {
             if hit(rect) {
-                self.enter_compose(ComposeTarget::Ask);
+                self.focus = Focus::ActionLog;
+                self.selected_checkpoint = idx;
                 return None;
             }
         }
 
-        if let Some(rect) = self.layout.discussion_area {
+        if let Some(rect) = self.layout.action_log_area {
             if hit(rect) {
-                self.focus = Focus::Discussion;
+                self.focus = Focus::ActionLog;
                 return None;
             }
         }
@@ -952,4 +1284,27 @@ fn parse_dropped_paths(raw: &str) -> Vec<PathBuf> {
         }
     }
     out
+}
+
+fn inset_border(r: Rect) -> Rect {
+    Rect::new(
+        r.x.saturating_add(1),
+        r.y.saturating_add(1),
+        r.width.saturating_sub(2),
+        r.height.saturating_sub(2),
+    )
+}
+
+fn clamp_to_rect(pt: (u16, u16), r: Rect) -> (u16, u16) {
+    let max_x = r.x.saturating_add(r.width.saturating_sub(1));
+    let max_y = r.y.saturating_add(r.height.saturating_sub(1));
+    (pt.0.clamp(r.x, max_x), pt.1.clamp(r.y, max_y))
+}
+
+pub(crate) fn normalize_points(a: (u16, u16), b: (u16, u16)) -> ((u16, u16), (u16, u16)) {
+    if a.1 < b.1 || (a.1 == b.1 && a.0 <= b.0) {
+        (a, b)
+    } else {
+        (b, a)
+    }
 }

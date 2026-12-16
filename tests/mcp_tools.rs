@@ -97,7 +97,8 @@ async fn all_8_tools_and_blocking_nonblocking_semantics() {
         .await
         .unwrap();
 
-    // 4. answer_question -> emits question_final on /events once tree completes
+    // 4. answer_question saves locally without auto-emitting question_final;
+    // explicit board.send_plan emits plan_sent + question_final.
     client
         .call_tool(
             CallToolRequestParams::new("answer_question").with_arguments(args(serde_json::json!({
@@ -110,19 +111,32 @@ async fn all_8_tools_and_blocking_nonblocking_semantics() {
         .await
         .unwrap();
 
-    // Drain SSE until we see question_final
+    daemon
+        .rpc(
+            "board.send_plan",
+            serde_json::json!({ "workspace_dir": workspace }),
+        )
+        .await
+        .unwrap();
+
+    // Drain SSE until we see plan_sent / question_final
+    let mut saw_plan_sent = false;
     let mut saw_question_final = false;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    while tokio::time::Instant::now() < deadline {
+    while tokio::time::Instant::now() < deadline && !(saw_plan_sent && saw_question_final) {
         if let Ok(Some(Ok(bytes))) =
             tokio::time::timeout(Duration::from_millis(500), sse_stream.next()).await
         {
-            if String::from_utf8_lossy(&bytes).contains("question_final") {
+            let chunk = String::from_utf8_lossy(&bytes);
+            if chunk.contains("plan_sent") {
+                saw_plan_sent = true;
+            }
+            if chunk.contains("question_final") {
                 saw_question_final = true;
-                break;
             }
         }
     }
+    assert!(saw_plan_sent, "expected plan_sent SSE event");
     assert!(saw_question_final, "expected question_final SSE event");
 
     // 5. reopen_question
@@ -206,6 +220,21 @@ async fn all_8_tools_and_blocking_nonblocking_semantics() {
                 "code": "Q2",
                 "answer": "a"
             }),
+        )
+        .await
+        .unwrap();
+
+    // Answering alone does NOT unblock blocking ask until user consciously sends the plan
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(
+        !client_task.is_finished(),
+        "blocking ask must remain pending until board.send_plan"
+    );
+
+    daemon
+        .rpc(
+            "board.send_plan",
+            serde_json::json!({ "workspace_dir": workspace }),
         )
         .await
         .unwrap();

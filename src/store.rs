@@ -15,7 +15,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::board::{Question, QuestionBoard, QuestionStatus, Section, Summary};
-use crate::schema::{boards, questions, sections};
+use crate::schema::{boards, checkpoints, questions, sections};
 
 pub const MIGRATIONS: EmbeddedMigrations = embed_migrations!("migrations");
 
@@ -38,6 +38,25 @@ pub enum StoreError {
 
     #[error("SQLite migration error: {0}")]
     Migration(String),
+
+    #[error("checkpoint #{0} not found")]
+    CheckpointNotFound(i32),
+}
+
+/// An append-only workspace-level checkpoint entry displayed in the Action Log.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Checkpoint {
+    pub seq: i32,
+    pub kind: String,
+    pub summary: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BoardSnapshot {
+    questions: Vec<Question>,
+    sections: Vec<Section>,
+    summary: Summary,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,6 +77,8 @@ pub struct BoardRecord {
     pub summary: Summary,
     #[serde(default)]
     pub hide_answered: bool,
+    #[serde(default)]
+    pub checkpoints: Vec<Checkpoint>,
 }
 
 impl BoardRecord {
@@ -73,6 +94,7 @@ impl BoardRecord {
             sections: Vec::new(),
             summary: Summary::default(),
             hide_answered: false,
+            checkpoints: Vec::new(),
         })
     }
 
@@ -89,6 +111,29 @@ impl BoardRecord {
         self.sections = board.section_snapshot();
         self.summary = board.summary_snapshot();
         self.updated_at = Utc::now().to_rfc3339();
+    }
+
+    /// True if the user has made changes since the last `send_plan` checkpoint.
+    pub fn has_unsent_changes(&self) -> bool {
+        let last_sent_seq = self
+            .checkpoints
+            .iter()
+            .rev()
+            .find(|c| c.kind == "send_plan")
+            .map(|c| c.seq)
+            .unwrap_or(0);
+        if self
+            .checkpoints
+            .iter()
+            .any(|c| c.seq > last_sent_seq && c.kind != "initial" && c.kind != "send_plan")
+        {
+            return true;
+        }
+        last_sent_seq == 0
+            && self
+                .questions
+                .iter()
+                .any(|q| q.status == QuestionStatus::Final)
     }
 }
 
@@ -126,6 +171,31 @@ struct QuestionRow {
     status: String,
     question: String,
     payload_json: String,
+}
+
+#[derive(Debug, Clone, Identifiable, Queryable, Selectable, Associations)]
+#[diesel(table_name = checkpoints, primary_key(id), belongs_to(BoardRow, foreign_key = board_id))]
+struct CheckpointRow {
+    #[allow(dead_code)]
+    id: i32,
+    board_id: String,
+    seq: i32,
+    kind: String,
+    summary: String,
+    created_at: String,
+    #[allow(dead_code)]
+    snapshot_json: String,
+}
+
+#[derive(Debug, Insertable)]
+#[diesel(table_name = checkpoints)]
+struct NewCheckpointRow<'a> {
+    board_id: &'a str,
+    seq: i32,
+    kind: &'a str,
+    summary: &'a str,
+    created_at: &'a str,
+    snapshot_json: &'a str,
 }
 
 #[derive(Clone)]
@@ -233,6 +303,104 @@ impl BoardStore {
             .load(&mut *conn)?;
         hydrate_records(&mut conn, rows)
     }
+
+    /// Ensures checkpoint #1 (`initial`) exists before the first user edit so the user can always
+    /// revert back to the pre-edit board state.
+    pub fn ensure_initial_checkpoint(&self, record: &BoardRecord) -> Result<(), StoreError> {
+        let mut conn = self.conn.lock().expect("sqlite connection mutex poisoned");
+        let count: i64 = checkpoints::table
+            .filter(checkpoints::board_id.eq(&record.board_id))
+            .count()
+            .get_result(&mut *conn)?;
+        if count == 0 {
+            upsert_record_in_tx(&mut conn, record)?;
+            append_checkpoint_in_tx(&mut conn, record, "initial", "Initial board state")?;
+        }
+        Ok(())
+    }
+
+    /// Appends an immutable checkpoint entry for `record` to the workspace Action Log.
+    pub fn append_checkpoint(
+        &self,
+        record: &BoardRecord,
+        kind: &str,
+        summary: &str,
+    ) -> Result<Checkpoint, StoreError> {
+        let mut conn = self.conn.lock().expect("sqlite connection mutex poisoned");
+        append_checkpoint_in_tx(&mut conn, record, kind, summary)
+    }
+
+    /// Restores the board state from checkpoint `seq` and appends a new `revert` checkpoint
+    /// (the Action Log is strictly append-only).
+    pub fn revert_to_checkpoint(
+        &self,
+        workspace_dir: &Path,
+        seq: i32,
+    ) -> Result<BoardRecord, StoreError> {
+        let mut record = self.load_or_create(workspace_dir)?;
+        let mut conn = self.conn.lock().expect("sqlite connection mutex poisoned");
+        let row: CheckpointRow = checkpoints::table
+            .filter(checkpoints::board_id.eq(&record.board_id))
+            .filter(checkpoints::seq.eq(seq))
+            .select(CheckpointRow::as_select())
+            .first(&mut *conn)
+            .optional()?
+            .ok_or(StoreError::CheckpointNotFound(seq))?;
+
+        let snap: BoardSnapshot = serde_json::from_str(&row.snapshot_json)?;
+        record.questions = snap.questions;
+        record.sections = snap.sections;
+        record.summary = snap.summary;
+        record.updated_at = Utc::now().to_rfc3339();
+
+        let cp = conn.transaction::<_, StoreError, _>(|conn| {
+            upsert_record_in_tx(conn, &record)?;
+            append_checkpoint_in_tx(
+                conn,
+                &record,
+                "revert",
+                &format!("Reverted to #{seq} ({})", row.summary),
+            )
+        })?;
+        record.checkpoints.push(cp);
+        Ok(record)
+    }
+}
+
+fn append_checkpoint_in_tx(
+    conn: &mut SqliteConnection,
+    record: &BoardRecord,
+    kind: &str,
+    summary: &str,
+) -> Result<Checkpoint, StoreError> {
+    let max_seq: Option<i32> = checkpoints::table
+        .filter(checkpoints::board_id.eq(&record.board_id))
+        .select(diesel::dsl::max(checkpoints::seq))
+        .first(conn)?;
+    let next_seq = max_seq.unwrap_or(0) + 1;
+    let created_at = Utc::now().to_rfc3339();
+    let snapshot_json = serde_json::to_string(&BoardSnapshot {
+        questions: record.questions.clone(),
+        sections: record.sections.clone(),
+        summary: record.summary.clone(),
+    })?;
+    let new_row = NewCheckpointRow {
+        board_id: &record.board_id,
+        seq: next_seq,
+        kind,
+        summary,
+        created_at: &created_at,
+        snapshot_json: &snapshot_json,
+    };
+    diesel::insert_into(checkpoints::table)
+        .values(&new_row)
+        .execute(conn)?;
+    Ok(Checkpoint {
+        seq: next_seq,
+        kind: kind.to_string(),
+        summary: summary.to_string(),
+        created_at,
+    })
 }
 
 /// Opens SQLite in WAL mode with foreign keys enabled and runs all pending embedded migrations.
@@ -343,11 +511,18 @@ fn hydrate_records(
         .load(conn)?;
     let grouped_questions = question_rows.grouped_by(&board_rows);
 
+    let checkpoint_rows: Vec<CheckpointRow> = CheckpointRow::belonging_to(&board_rows)
+        .order(checkpoints::seq.asc())
+        .select(CheckpointRow::as_select())
+        .load(conn)?;
+    let grouped_checkpoints = checkpoint_rows.grouped_by(&board_rows);
+
     let mut out = Vec::with_capacity(board_rows.len());
-    for ((b, secs), qs) in board_rows
+    for (((b, secs), qs), cps) in board_rows
         .into_iter()
         .zip(grouped_sections)
         .zip(grouped_questions)
+        .zip(grouped_checkpoints)
     {
         let sections = secs
             .into_iter()
@@ -365,6 +540,16 @@ fn hydrate_records(
             .map(|q| Ok(serde_json::from_str(&q.payload_json)?))
             .collect::<Result<Vec<_>, StoreError>>()?;
 
+        let checkpoints = cps
+            .into_iter()
+            .map(|c| Checkpoint {
+                seq: c.seq,
+                kind: c.kind,
+                summary: c.summary,
+                created_at: c.created_at,
+            })
+            .collect();
+
         out.push(BoardRecord {
             board_id: b.board_id,
             workspace_dir: b.workspace_dir,
@@ -376,6 +561,7 @@ fn hydrate_records(
             sections,
             summary: serde_json::from_str(&b.summary_json)?,
             hide_answered: b.hide_answered != 0,
+            checkpoints,
         });
     }
 

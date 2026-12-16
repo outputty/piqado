@@ -7,7 +7,7 @@ use syntect::highlighting::{Theme, ThemeSet};
 use syntect::parsing::SyntaxSet;
 use syntect::util::LinesWithEndings;
 
-use crate::tui::mermaid::render_mermaid;
+use crate::tui::mermaid::render_mermaid_with_width;
 
 fn syntax_set() -> &'static SyntaxSet {
     static SS: OnceLock<SyntaxSet> = OnceLock::new();
@@ -58,6 +58,15 @@ pub fn highlight_code(code: &str, lang: Option<&str>) -> Vec<Line<'static>> {
 /// Renders markdown via `tui-markdown`, with `mermaid-text` for Mermaid fences and `syntect`
 /// for syntax-highlighted code blocks.
 pub fn render_markdown(md: &str, show_raw_mermaid: bool) -> Vec<Line<'static>> {
+    render_markdown_with_width(md, show_raw_mermaid, None)
+}
+
+/// Width-aware markdown renderer so Mermaid diagrams fit inside the target container without wrapping.
+pub fn render_markdown_with_width(
+    md: &str,
+    show_raw_mermaid: bool,
+    max_width: Option<usize>,
+) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     let mut prose = String::new();
     let mut in_fence = false;
@@ -91,7 +100,7 @@ pub fn render_markdown(md: &str, show_raw_mermaid: bool) -> Vec<Line<'static>> {
         if in_fence && trimmed.starts_with("```") {
             in_fence = false;
             if fence_lang == "mermaid" && !show_raw_mermaid {
-                if let Some(diagram) = render_mermaid(&fence_buf) {
+                if let Some(diagram) = render_mermaid_with_width(&fence_buf, max_width) {
                     lines.extend(
                         diagram
                             .into_iter()

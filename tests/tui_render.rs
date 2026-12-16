@@ -126,25 +126,60 @@ fn renders_sidebar_question_section_summary_and_narrow_autocollapse() {
     assert!(txt.contains("(excluded by A)"));
     assert!(txt.contains("[Answer]"));
     assert!(txt.contains("[Undo]"));
-    assert!(txt.contains("[Comma]"));
-    assert!(txt.contains("[Tab]"));
+    assert!(txt.contains("Freeform answer"));
+    assert!(txt.contains("Action Log"));
+    assert!(txt.contains("Send Plan (S)"));
 
-    // Wide layout puts Discussion on the right of Answers
+    // Wide layout puts Action Log on the right of Answers; Discussion is hidden by default
     let wide_ans = app.layout.answers_area.unwrap();
-    let wide_disc = app.layout.discussion_area.unwrap();
-    assert!(wide_disc.x >= wide_ans.x + wide_ans.width);
+    let wide_log = app.layout.action_log_area.unwrap();
+    assert!(wide_log.x >= wide_ans.x + wide_ans.width);
+    assert!(app.layout.discussion_window_area.is_none());
 
-    // Tab rotates through active panels and `z` zooms active panel full screen
+    // Pressing `i` opens the distinct Discussion window showing round choices; `Esc` closes it
+    app.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
+    assert!(app.discussion_open);
+    term.draw(|f| render(f, &mut app)).unwrap();
+    let txt_disc = buffer_text(&term);
+    assert!(app.layout.discussion_window_area.is_some());
+    assert!(txt_disc.contains("Discussion"));
+    assert!(txt_disc.contains("[Comma]"));
+    assert!(txt_disc.contains("[Tab]"));
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(!app.discussion_open);
+
+    // Freeform answer field expands up to 5 content lines (height 7) on Shift+Enter, then caps
+    app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+    for _ in 0..7 {
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+    }
+    assert_eq!(app.composer_height_for(&app.answer_draft_key()), 7);
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+
+    // Tab rotates through active panels and `z` zooms ActionLog full screen
     assert_eq!(app.focus, Focus::Answers);
     app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
-    assert_eq!(app.focus, Focus::Discussion);
+    assert_eq!(app.focus, Focus::ActionLog);
     app.handle_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE));
     assert!(app.zoomed);
     term.draw(|f| render(f, &mut app)).unwrap();
-    assert_eq!(app.layout.discussion_area.unwrap().width, 120);
+    assert_eq!(app.layout.action_log_area.unwrap().width, 120);
     assert!(app.layout.question_area.is_none());
     app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
     assert!(!app.zoomed);
+
+    // Pressing `y` copies active container contents cleanly without box-drawing borders
+    app.focus = Focus::Question;
+    term.draw(|f| render(f, &mut app)).unwrap();
+    let copy_act = app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+    match copy_act {
+        Some(piqado::tui::app::TuiAction::CopyText(copied)) => {
+            assert!(copied.contains("Q1: Which formats?"));
+            assert!(!copied.contains('│'));
+            assert!(!copied.contains('┌'));
+        }
+        other => panic!("expected CopyText, got {other:?}"),
+    }
 
     // Hide answered hides Q1a (which is final)
     app.hide_answered = true;
@@ -152,15 +187,15 @@ fn renders_sidebar_question_section_summary_and_narrow_autocollapse() {
     let txt_hidden = buffer_text(&term);
     assert!(!txt_hidden.contains("Q1a"));
 
-    // Narrow render (< 80 cols) auto-collapses sidebar and moves Discussion below Answers
+    // Narrow render (< 80 cols) auto-collapses sidebar and moves Action Log below Answers
     let mut narrow = Terminal::new(TestBackend::new(60, 25)).unwrap();
     narrow.draw(|f| render(f, &mut app)).unwrap();
     let txt_narrow = buffer_text(&narrow);
     assert!(!txt_narrow.contains("Hide answered"));
     assert!(txt_narrow.contains("Export > Q1"));
     let narrow_ans = app.layout.answers_area.unwrap();
-    let narrow_disc = app.layout.discussion_area.unwrap();
-    assert!(narrow_disc.y >= narrow_ans.y + narrow_ans.height);
+    let narrow_log = app.layout.action_log_area.unwrap();
+    assert!(narrow_log.y >= narrow_ans.y + narrow_ans.height);
 
     // Section page
     app.active_page = ActivePage::Section("Export".into());
@@ -177,6 +212,9 @@ fn renders_sidebar_question_section_summary_and_narrow_autocollapse() {
     assert!(txt_sum.contains("Export engine"));
     assert!(txt_sum.contains("Before:"));
     assert!(txt_sum.contains("After:"));
-    assert!(txt_sum.contains("Keep CSV fast"));
-    assert!(txt_sum.contains("jump: #1"));
+    // Steering messages appear when opening the Discussion window on Summary
+    app.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
+    term.draw(|f| render(f, &mut app)).unwrap();
+    let txt_sum_disc = buffer_text(&term);
+    assert!(txt_sum_disc.contains("Keep CSV fast"));
 }

@@ -34,7 +34,20 @@ diesel::table! {
     }
 }
 
+diesel::table! {
+    checkpoints (id) {
+        id -> Integer,
+        board_id -> Text,
+        seq -> Integer,
+        kind -> Text,
+        summary -> Text,
+        created_at -> Text,
+        snapshot_json -> Text,
+    }
+}
+
 diesel::joinable!(sections -> boards (board_id));
 diesel::joinable!(questions -> boards (board_id));
+diesel::joinable!(checkpoints -> boards (board_id));
 
-diesel::allow_tables_to_appear_in_same_query!(boards, sections, questions,);
+diesel::allow_tables_to_appear_in_same_query!(boards, sections, questions, checkpoints,);

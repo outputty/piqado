@@ -1,7 +1,7 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use piqado::tui::app::App;
 use piqado::tui::markdown::render_markdown;
-use piqado::tui::mermaid::render_mermaid;
+use piqado::tui::mermaid::{render_mermaid, render_mermaid_with_width};
 
 #[test]
 fn renders_flowchart_and_sequence_diagram_and_toggles_raw_on_m_and_fallbacks_cleanly() {
@@ -53,4 +53,18 @@ fn renders_flowchart_and_sequence_diagram_and_toggles_raw_on_m_and_fallbacks_cle
         .join("\n");
     assert!(text_raw.contains("flowchart LR"));
     assert!(!text_raw.contains("┌"));
+
+    // Wide horizontal flowchart automatically adapts to fit within max_width without wrapping
+    let wide = "flowchart LR\n  A[Axum Daemon] --> B[BoardStore] --> C[Diesel 2.4 ORM] --> D[(piqado.db WAL)]";
+    let fitted = render_mermaid_with_width(wide, Some(50)).expect("wide flowchart should render");
+    for line in &fitted {
+        assert!(
+            line.chars().count() <= 50,
+            "mermaid line exceeded 50 chars ({}): {line}",
+            line.chars().count()
+        );
+    }
+    let joined_fitted = fitted.join("\n");
+    assert!(joined_fitted.contains("Axum Daemon"));
+    assert!(joined_fitted.contains("piqado.db WAL"));
 }
