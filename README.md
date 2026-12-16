@@ -25,7 +25,7 @@ piqado
 piqado status
 
 # Connect via Streamable HTTP (MCP 2.0)
-pi mcp add piqado --url http://127.0.0.1:4190/mcp --protocol 2026-07-28
+pi mcp add piqado --url http://127.0.0.1:4191/mcp --protocol 2026-07-28
 
 # Or run the MCP stdio shim
 piqado mcp --workspace /path/to/repo
