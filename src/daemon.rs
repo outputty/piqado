@@ -36,7 +36,7 @@ use crate::store::{
     default_data_dir, workspace_key, write_json_atomic, BoardRecord, BoardStore, StoreError,
 };
 
-pub const DEFAULT_PORT: u16 = 4190;
+pub const DEFAULT_PORT: u16 = 4191;
 
 #[derive(Debug, Error)]
 pub enum DaemonError {
