@@ -3,6 +3,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use piqado::daemon::{connect_running, format_status, run_daemon, DEFAULT_PORT};
+use piqado::mcp::stdio::run_stdio_mcp;
 
 #[derive(Parser)]
 #[command(name = "piqado", version, about = "Local Q&A board daemon, MCP server, and TUI")]
@@ -27,10 +28,14 @@ enum Commands {
         #[arg(long, env = "PIQADO_DATA_DIR")]
         data_dir: Option<PathBuf>,
     },
-    /// Run the MCP 2.0 stdio shim (coming in #2)
+    /// Run the MCP 2.0 stdio shim
     Mcp {
         #[arg(long)]
         workspace: Option<PathBuf>,
+        #[arg(long, env = "PIQADO_PORT")]
+        port: Option<u16>,
+        #[arg(long, env = "PIQADO_DATA_DIR")]
+        data_dir: Option<PathBuf>,
     },
 }
 
@@ -67,9 +72,16 @@ async fn main() -> ExitCode {
                 }
             }
         }
-        Some(Commands::Mcp { .. }) => {
-            eprintln!("MCP stdio shim is not yet implemented (see issue #2)");
-            ExitCode::FAILURE
+        Some(Commands::Mcp {
+            workspace,
+            port,
+            data_dir,
+        }) => {
+            if let Err(err) = run_stdio_mcp(workspace, data_dir, port).await {
+                eprintln!("piqado mcp error: {err}");
+                return ExitCode::FAILURE;
+            }
+            ExitCode::SUCCESS
         }
         None => {
             eprintln!("TUI mode is not yet implemented (see issue #3)");
