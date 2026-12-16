@@ -6,7 +6,7 @@ use ratatui::Frame;
 
 use crate::board::QuestionBoard;
 use crate::tui::app::{App, Focus};
-use crate::tui::{
+use crate::tui::components::ui::{
     push_blank_if_needed, push_code_section, push_markdown_section, render_scrollable_body,
     wrapped_line_rows,
 };

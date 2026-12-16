@@ -1,12 +1,13 @@
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Padding, Paragraph};
+use ratatui::widgets::{Block, Borders, Clear, Padding};
 use ratatui::Frame;
 
 use crate::board::{MessageFrom, QuestionBoard};
 use crate::tui::app::App;
-use crate::tui::{centered_rect, render_composer, render_scrollable_lines};
+use crate::tui::components::modals::render_discussion_options;
+use crate::tui::components::ui::{centered_rect, render_composer, render_scrollable_lines};
 
 /// Renders the distinct floating worktree-level Discussion window (opened on `i`, closed on `Esc`)
 /// that drives the active worktree with messages and drag-and-drop image attachments.
@@ -230,49 +231,7 @@ pub fn render_discussion_window(
     }
 
     if let (Some(area), Some((msg_idx, choices))) = (popup_area, active_choices) {
-        let popup_block = Block::default()
-            .title(Line::from(Span::styled(
-                " Choose an answer (↑↓ select • Enter send • 1-9 quick pick) ",
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            )))
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::Cyan));
-        let popup_inner = popup_block.inner(area);
-        frame.render_widget(popup_block, area);
-
-        let active_idx = app
-            .discussion_choice_idx
-            .min(choices.len().saturating_sub(1));
-        let mut opt_lines = Vec::with_capacity(choices.len());
-        for (i, choice) in choices.iter().enumerate() {
-            let selected = i == active_idx;
-            let prefix = if selected { "▸ " } else { "  " };
-            let label = format!("{prefix}{}. {choice}", i + 1);
-            let style = if selected {
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(Color::White)
-            };
-            opt_lines.push(Line::from(Span::styled(label, style)));
-            if (i as u16) < popup_inner.height {
-                app.layout.choice_buttons.push((
-                    Rect::new(
-                        popup_inner.x,
-                        popup_inner.y + i as u16,
-                        popup_inner.width,
-                        1,
-                    ),
-                    msg_idx,
-                    choice.clone(),
-                ));
-            }
-        }
-        frame.render_widget(Paragraph::new(opt_lines), popup_inner);
+        render_discussion_options(frame, area, app, msg_idx, &choices);
     }
 
     let composer_title = if popup_area.is_some() {
