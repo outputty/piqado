@@ -955,7 +955,17 @@ pub(crate) fn render_scrollable_lines(
     if *max > 0 {
         let mut sb_state = ScrollbarState::new(*max as usize).position(*offset as usize);
         frame.render_stateful_widget(
-            Scrollbar::new(ScrollbarOrientation::VerticalRight),
+            Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .begin_symbol(None)
+                .end_symbol(None)
+                .track_symbol(Some("│"))
+                .thumb_symbol("┃")
+                .track_style(
+                    Style::default()
+                        .fg(Color::DarkGray)
+                        .add_modifier(Modifier::DIM),
+                )
+                .thumb_style(Style::default().fg(Color::DarkGray)),
             area,
             &mut sb_state,
         );
