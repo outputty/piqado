@@ -22,6 +22,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{broadcast, oneshot, Mutex};
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::StreamExt as _;
+use uuid::Uuid;
 
 use crate::agents::pi_rpc::{request_context_via_bridge, run_pi_rpc};
 use crate::agents::sampling::{peer_supports_sampling, request_sampling_reply};
@@ -32,8 +33,7 @@ use crate::board::{
 };
 use crate::mcp::PiqadoMcpServer;
 use crate::store::{
-    default_data_dir, random_hex, workspace_key, write_json_atomic, BoardRecord, BoardStore,
-    StoreError,
+    default_data_dir, workspace_key, write_json_atomic, BoardRecord, BoardStore, StoreError,
 };
 
 pub const DEFAULT_PORT: u16 = 4190;
@@ -166,7 +166,7 @@ impl DaemonState {
         workspace_dir: &Path,
     ) -> Result<oneshot::Receiver<SessionContext>, StoreError> {
         let (_, key) = workspace_key(workspace_dir)?;
-        let request_id = random_hex(8)?;
+        let request_id = Uuid::new_v4().simple().to_string();
         let (tx, rx) = oneshot::channel();
         self.pending_context
             .lock()
@@ -229,7 +229,7 @@ pub fn ensure_token(data_dir: &Path) -> Result<String, DaemonError> {
             return Ok(existing);
         }
     }
-    let token = random_hex(32)?;
+    let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
     let tmp = path.with_extension("token.tmp");
     fs::write(&tmp, format!("{token}\n"))?;
     set_owner_only_perms(&tmp)?;

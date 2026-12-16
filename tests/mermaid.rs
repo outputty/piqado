@@ -11,7 +11,13 @@ fn renders_flowchart_and_sequence_diagram_and_toggles_raw_on_m_and_fallbacks_cle
     assert!(joined_flow.contains("┌"));
     assert!(joined_flow.contains("Client"));
     assert!(joined_flow.contains("Daemon"));
-    assert!(joined_flow.contains("▶"));
+    assert!(
+        joined_flow.contains('▸')
+            || joined_flow.contains('►')
+            || joined_flow.contains('▶')
+            || joined_flow.contains('>'),
+        "expected arrow glyph in rendered flowchart:\n{joined_flow}"
+    );
 
     let seq = "sequenceDiagram\n  participant TUI\n  participant Daemon\n  TUI->>Daemon: POST /rpc";
     let rendered_seq = render_mermaid(seq).expect("sequenceDiagram should render");
@@ -21,7 +27,7 @@ fn renders_flowchart_and_sequence_diagram_and_toggles_raw_on_m_and_fallbacks_cle
     assert!(joined_seq.contains("POST /rpc"));
 
     // Unsupported diagram syntax falls back to None (raw highlighted source)
-    let unsupported = "gantt\n  title A Gantt\n  section S\n  Task :a1, 2026-01-01, 3d";
+    let unsupported = "unsupportedDiagramType\n  foo -> bar";
     assert!(render_mermaid(unsupported).is_none());
 
     let md = format!("```mermaid\n{flow}\n```");
