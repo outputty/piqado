@@ -414,7 +414,6 @@ fn dispatch_rpc(
             }
             let p: P = serde_json::from_value(params)?;
             let mut record = state.store.load_or_create(&p.workspace_dir)?;
-            state.store.ensure_initial_checkpoint(&record)?;
             let mut board = record.to_board();
             let was_final = board.get(&p.code)?.status == QuestionStatus::Final;
             if was_final {
@@ -425,9 +424,6 @@ fn dispatch_rpc(
             let q = board.get(&p.code)?.clone();
             record.apply_board(&board);
             state.store.save(&record)?;
-            let verb = if was_final { "Updated" } else { "Answered" };
-            let summary = format!("{verb} {} -> {}", p.code, truncate_summary(&p.answer, 40));
-            state.store.append_checkpoint(&record, "answer", &summary)?;
             emit_board_updated(state, &record, "question_finalized");
             Ok(serde_json::to_value(q)?)
         }
@@ -529,15 +525,11 @@ fn dispatch_rpc(
             }
             let p: P = serde_json::from_value(params)?;
             let mut record = state.store.load_or_create(&p.workspace_dir)?;
-            state.store.ensure_initial_checkpoint(&record)?;
             let mut board = record.to_board();
             board.withdraw(&p.code)?;
             let q = board.get(&p.code)?.clone();
             record.apply_board(&board);
             state.store.save(&record)?;
-            state
-                .store
-                .append_checkpoint(&record, "withdraw", &format!("Withdrew {}", p.code))?;
             emit_board_updated(state, &record, "question_withdrawn");
             Ok(serde_json::to_value(q)?)
         }
@@ -646,18 +638,11 @@ fn dispatch_rpc(
             }
             let p: P = serde_json::from_value(params)?;
             let mut record = state.store.load_or_create(&p.workspace_dir)?;
-            state.store.ensure_initial_checkpoint(&record)?;
             let mut board = record.to_board();
-            let picks_label = p.picks.join(", ");
             board.pick_choice(&p.code, p.index, p.picks)?;
             let q = board.get(&p.code)?.clone();
             record.apply_board(&board);
             state.store.save(&record)?;
-            state.store.append_checkpoint(
-                &record,
-                "pick_choice",
-                &format!("Picked {picks_label} on {}", p.code),
-            )?;
             emit_board_updated(state, &record, "choice_picked");
             Ok(serde_json::to_value(q)?)
         }

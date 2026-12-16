@@ -874,7 +874,7 @@ impl QuestionBoard {
         code: &str,
         answer: &str,
         notes: Option<&str>,
-        by: AnswerBy,
+        _by: AnswerBy,
     ) -> Result<(), BoardError> {
         {
             let q = self.get(code)?;
@@ -892,10 +892,9 @@ impl QuestionBoard {
             let q = self.get_mut(code)?;
             q.status = QuestionStatus::Final;
             q.delivery = Some(DeliveryStatus::Held);
-            q.answer = Some(resolved.clone());
-            q.notes = clean_notes.clone();
+            q.answer = Some(resolved);
+            q.notes = clean_notes;
         }
-        self.add_message(code, answer_message(&resolved, clean_notes.as_deref(), by))?;
         Ok(())
     }
 
@@ -904,7 +903,7 @@ impl QuestionBoard {
         code: &str,
         answer: &str,
         notes: Option<&str>,
-        by: AnswerBy,
+        _by: AnswerBy,
     ) -> Result<(), BoardError> {
         {
             let q = self.get(code)?;
@@ -918,10 +917,9 @@ impl QuestionBoard {
         let clean_notes = notes.filter(|n| !n.is_empty()).map(ToOwned::to_owned);
         {
             let q = self.get_mut(code)?;
-            q.answer = Some(resolved.clone());
-            q.notes = clean_notes.clone();
+            q.answer = Some(resolved);
+            q.notes = clean_notes;
         }
-        self.add_message(code, answer_message(&resolved, clean_notes.as_deref(), by))?;
         Ok(())
     }
 
@@ -1272,22 +1270,14 @@ impl QuestionBoard {
     }
 
     pub fn withdraw(&mut self, code: &str) -> Result<(), BoardError> {
-        let msg = {
+        {
             let q = self.get(code)?;
             if q.status == QuestionStatus::Open {
                 return Err(BoardError::NoAnswerToUndo {
                     code: code.to_string(),
                 });
             }
-            let ans = q.answer.as_deref().unwrap_or("");
-            let notes = q
-                .notes
-                .as_deref()
-                .map(|n| format!(" - {n}"))
-                .unwrap_or_default();
-            format!("withdrew: {ans}{notes}")
-        };
-        self.add_message(code, ThreadMessage::new(MessageFrom::User, msg))?;
+        }
         let q = self.get_mut(code)?;
         q.status = QuestionStatus::Open;
         q.delivery = None;
@@ -1468,20 +1458,6 @@ fn letter_of(options: &[QuestionOption], label: &str) -> char {
         .position(|opt| opt.label == label)
         .unwrap_or(0);
     char::from(b'A' + (idx as u8))
-}
-
-fn answer_message(answer: &str, notes: Option<&str>, by: AnswerBy) -> ThreadMessage {
-    let text = match notes {
-        Some(n) if !n.is_empty() => format!("{answer} - {n}"),
-        _ => answer.to_string(),
-    };
-    match by {
-        AnswerBy::Agent => {
-            ThreadMessage::new(MessageFrom::Agent, format!("answered for you: {text}"))
-        }
-        AnswerBy::Session => ThreadMessage::new(MessageFrom::Session, format!("relayed: {text}")),
-        AnswerBy::User => ThreadMessage::new(MessageFrom::User, format!("answer: {text}")),
-    }
 }
 
 fn require_letters(

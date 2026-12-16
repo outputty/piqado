@@ -526,13 +526,34 @@ impl App {
             .unwrap_or(&[])
     }
 
+    /// Returns the checked option indices for `q`, falling back to deriving them from `q.answer`
+    /// when the user hasn't toggled options locally yet.
+    pub fn effective_selected(&self, q: &Question) -> Vec<usize> {
+        if let Some(picks) = self.selected_options.get(&q.code) {
+            return picks.clone();
+        }
+        let Some(ref ans) = q.answer else {
+            return Vec::new();
+        };
+        let parts: Vec<&str> = ans.split(';').map(str::trim).collect();
+        let mut out = Vec::new();
+        for (idx, opt) in q.options.iter().enumerate() {
+            let letter = char::from(b'A' + (idx as u8));
+            let formatted = format!("{letter}. {}", opt.label);
+            if parts.iter().any(|p| *p == formatted || *p == opt.label) {
+                out.push(idx);
+            }
+        }
+        out
+    }
+
     /// Returns the letter of an already-selected option that excludes `idx`, if any.
     pub fn excluded_by(&self, q: &Question, idx: usize) -> Option<char> {
         let letter = char::from(b'A' + (idx as u8)).to_string();
-        let selected = self.selected_for(&q.code);
+        let selected = self.effective_selected(q);
         for group in &q.exclusive {
             if group.contains(&letter) {
-                for &sel_idx in selected {
+                for &sel_idx in &selected {
                     if sel_idx != idx {
                         let sel_letter = char::from(b'A' + (sel_idx as u8));
                         if group.contains(&sel_letter.to_string()) {
@@ -552,7 +573,11 @@ impl App {
         if self.excluded_by(q, idx).is_some() {
             return;
         }
-        let entry = self.selected_options.entry(q.code.clone()).or_default();
+        let initial = self.effective_selected(q);
+        let entry = self
+            .selected_options
+            .entry(q.code.clone())
+            .or_insert(initial);
         if q.multiple {
             if let Some(pos) = entry.iter().position(|&x| x == idx) {
                 entry.remove(pos);
@@ -567,14 +592,58 @@ impl App {
         }
     }
 
+    /// Toggles option `idx` visually and persists the local selection on the board (without logging
+    /// to the Action Log — the Action Log only records conscious submissions to the session).
+    pub fn toggle_and_persist_option(&mut self, idx: usize) -> Option<TuiAction> {
+        let record = self.current_board()?.clone();
+        let ActivePage::Question(code) = self.active_page.clone() else {
+            return None;
+        };
+        let board = record.to_board();
+        let q = board.get(&code).ok()?.clone();
+        self.toggle_option(&q, idx);
+        let picks = self.selected_for(&code).to_vec();
+        let draft = self.draft_for(&self.answer_draft_key()).trim().to_string();
+        let ws = PathBuf::from(&record.workspace_dir);
+
+        if !picks.is_empty() {
+            let ans = board.choice_answer(&code, &picks).ok()?;
+            let notes = if draft.is_empty() {
+                q.notes.clone()
+            } else {
+                Some(draft)
+            };
+            Some(TuiAction::Answer {
+                workspace_dir: ws,
+                code,
+                answer: ans,
+                notes,
+            })
+        } else if !draft.is_empty() {
+            Some(TuiAction::Answer {
+                workspace_dir: ws,
+                code,
+                answer: draft,
+                notes: None,
+            })
+        } else if q.status == QuestionStatus::Final {
+            Some(TuiAction::Withdraw {
+                workspace_dir: ws,
+                code,
+            })
+        } else {
+            None
+        }
+    }
+
     pub fn build_answer_action(&mut self) -> Option<TuiAction> {
         let record = self.current_board()?.clone();
         let ActivePage::Question(ref code) = self.active_page else {
             return None;
         };
         let board = record.to_board();
-        let _q = board.get(code).ok()?;
-        let picks = self.selected_for(code).to_vec();
+        let q = board.get(code).ok()?;
+        let picks = self.effective_selected(q);
         let ans_key = self.answer_draft_key();
         let draft = self.draft_for(&ans_key).trim().to_string();
 
@@ -589,7 +658,6 @@ impl App {
         };
 
         self.drafts.remove(&ans_key);
-        self.selected_options.remove(code);
 
         Some(TuiAction::Answer {
             workspace_dir: PathBuf::from(&record.workspace_dir),
@@ -903,13 +971,8 @@ impl App {
                 self.rotate_focus(1);
             }
             KeyCode::Char(' ') => {
-                if let (Some(b), ActivePage::Question(code)) =
-                    (self.current_board().cloned(), self.active_page.clone())
-                {
-                    let board = b.to_board();
-                    if let Ok(q) = board.get(&code) {
-                        self.toggle_option(q, self.focused_option);
-                    }
+                if matches!(self.active_page, ActivePage::Question(_)) {
+                    return self.toggle_and_persist_option(self.focused_option);
                 }
             }
             KeyCode::Char('a') => {
@@ -923,7 +986,10 @@ impl App {
                         Focus::Question
                     };
                 }
-                Focus::Answers | Focus::Question => {
+                Focus::Answers => {
+                    return self.toggle_and_persist_option(self.focused_option);
+                }
+                Focus::Question => {
                     return self.answer_or_submit_focused();
                 }
                 Focus::ActionLog => {
@@ -993,16 +1059,9 @@ impl App {
             },
             KeyCode::Char(c) if ('1'..='9').contains(&c) => {
                 let idx = (c as usize) - ('1' as usize);
-                if let (Some(b), ActivePage::Question(code)) =
-                    (self.current_board().cloned(), self.active_page.clone())
-                {
-                    let board = b.to_board();
-                    if let Ok(q) = board.get(&code) {
-                        if idx < q.options.len() {
-                            self.focused_option = idx;
-                            self.toggle_option(q, idx);
-                        }
-                    }
+                if matches!(self.active_page, ActivePage::Question(_)) {
+                    self.focused_option = idx;
+                    return self.toggle_and_persist_option(idx);
                 }
             }
             _ => {}
@@ -1157,34 +1216,7 @@ impl App {
             if hit(rect) {
                 self.focus = Focus::Answers;
                 self.focused_option = opt_idx;
-                if let (Some(b), ActivePage::Question(code)) =
-                    (self.current_board().cloned(), self.active_page.clone())
-                {
-                    let board = b.to_board();
-                    if let Ok(q) = board.get(&code) {
-                        self.toggle_option(q, opt_idx);
-                    }
-                }
-                return None;
-            }
-        }
-
-        if let Some(rect) = self.layout.answer_button {
-            if hit(rect) {
-                return self.build_answer_action();
-            }
-        }
-
-        if let Some(rect) = self.layout.undo_button {
-            if hit(rect) {
-                if let (Some(b), ActivePage::Question(code)) =
-                    (self.current_board(), &self.active_page)
-                {
-                    return Some(TuiAction::Withdraw {
-                        workspace_dir: PathBuf::from(&b.workspace_dir),
-                        code: code.clone(),
-                    });
-                }
+                return self.toggle_and_persist_option(opt_idx);
             }
         }
 

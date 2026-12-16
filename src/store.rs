@@ -113,27 +113,21 @@ impl BoardRecord {
         self.updated_at = Utc::now().to_rfc3339();
     }
 
-    /// True if the user has made changes since the last `send_plan` checkpoint.
+    /// True if the board has local changes made since the last `send_plan` submission.
     pub fn has_unsent_changes(&self) -> bool {
-        let last_sent_seq = self
+        let last_sent_at = self
             .checkpoints
             .iter()
             .rev()
             .find(|c| c.kind == "send_plan")
-            .map(|c| c.seq)
-            .unwrap_or(0);
-        if self
-            .checkpoints
-            .iter()
-            .any(|c| c.seq > last_sent_seq && c.kind != "initial" && c.kind != "send_plan")
-        {
-            return true;
-        }
-        last_sent_seq == 0
-            && self
+            .map(|c| c.created_at.as_str());
+        match last_sent_at {
+            Some(sent_at) => self.updated_at.as_str() > sent_at,
+            None => self
                 .questions
                 .iter()
-                .any(|q| q.status == QuestionStatus::Final)
+                .any(|q| q.status == QuestionStatus::Final),
+        }
     }
 }
 

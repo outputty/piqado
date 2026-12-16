@@ -145,11 +145,29 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     }
 
     if app.discussion_open {
+        dim_backdrop(frame);
         render_discussion_window(frame, full, app, &board);
     }
 
     render_toolbar(frame, toolbar_area, app);
     capture_and_highlight(frame, app);
+}
+
+/// Dims the underlying frame buffer behind the Discussion modal so the background recedes cleanly.
+fn dim_backdrop(frame: &mut Frame) {
+    let buf = frame.buffer_mut();
+    let area = buf.area;
+    for y in area.y..area.y + area.height {
+        for x in area.x..area.x + area.width {
+            let cell = &mut buf[(x, y)];
+            cell.set_style(
+                Style::default()
+                    .fg(Color::Rgb(60, 60, 68))
+                    .bg(Color::Reset)
+                    .add_modifier(Modifier::DIM),
+            );
+        }
+    }
 }
 
 fn capture_and_highlight(frame: &mut Frame, app: &mut App) {
@@ -293,7 +311,7 @@ fn render_toolbar(frame: &mut Frame, area: Rect, app: &App) {
     } else {
         (
             " NORMAL ",
-            " ↑↓ select • Space toggle • n freeform • e details • Enter submit • S send plan • i discussion • y/drag copy • Tab panel • z zoom • q quit",
+            " ↑↓ move • Space/Enter select • n freeform • e details • S send plan • i discussion • y/drag copy • Tab panel • z zoom • q quit",
         )
     };
     let badge_style = if app.discussion_open || app.is_composing() {

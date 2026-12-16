@@ -57,30 +57,26 @@ async fn keyboard_and_mouse_actions_update_daemon_and_preserve_drafts_on_sse() {
     let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
     term.draw(|f| render(f, &mut app)).unwrap();
 
-    // Mouse click on option 0 (SQLite)
+    // Mouse click on option 0 (SQLite) toggles selection visually and saves locally
+    // WITHOUT polluting Discussion thread or Action Log!
     let opt0_rect = app.layout.option_rows[0].0;
-    app.handle_mouse(MouseEvent {
-        kind: MouseEventKind::Down(MouseButton::Left),
-        column: opt0_rect.x + 2,
-        row: opt0_rect.y,
-        modifiers: KeyModifiers::NONE,
-    });
-    assert_eq!(app.selected_for("Q1"), &[0]);
-
-    // Mouse click on [Answer] button -> sends Answer action to daemon
-    let ans_rect = app.layout.answer_button.unwrap();
     let act = app
         .handle_mouse(MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
-            column: ans_rect.x + 1,
-            row: ans_rect.y,
+            column: opt0_rect.x + 2,
+            row: opt0_rect.y,
             modifiers: KeyModifiers::NONE,
         })
-        .expect("should emit Answer action");
+        .expect("clicking option should emit Answer action");
+    assert_eq!(app.selected_for("Q1"), &[0]);
     assert!(matches!(act, TuiAction::Answer { .. }));
     execute_action(&client, act).await.unwrap();
 
-    // Refresh boards (simulating SSE update) and verify Summary draft is still preserved
+    // Refresh boards (simulating SSE update) and verify:
+    // - answer saved locally
+    // - Discussion thread stays empty (answers do NOT show up in Discussion)
+    // - Action Log stays empty (only session submissions create checkpoints)
+    // - Summary draft is still preserved
     let boards_after: Vec<BoardRecord> = serde_json::from_value(
         client
             .rpc("board.list", serde_json::json!({}))
@@ -88,6 +84,15 @@ async fn keyboard_and_mouse_actions_update_daemon_and_preserve_drafts_on_sse() {
             .unwrap(),
     )
     .unwrap();
+    assert!(
+        boards_after[0].questions[0].thread.is_empty(),
+        "selecting an answer must not pollute Discussion thread"
+    );
+    assert!(
+        boards_after[0].checkpoints.is_empty(),
+        "selecting an answer must not create an Action Log checkpoint"
+    );
+    assert!(boards_after[0].has_unsent_changes());
     app.apply_boards(boards_after);
     assert_eq!(
         app.current_board().unwrap().questions[0].answer.as_deref(),
@@ -167,11 +172,13 @@ async fn keyboard_and_mouse_actions_update_daemon_and_preserve_drafts_on_sse() {
     kb_app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
     let kb_act = kb_app
         .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
-        .expect("Enter should submit focused option");
+        .expect("Enter should toggle & save focused option");
+    assert_eq!(kb_app.selected_for("Q1"), &[1]);
     assert!(matches!(
         kb_act,
         TuiAction::Answer { ref answer, .. } if answer == "B. Async-std"
     ));
+    execute_action(&client, kb_act).await.unwrap();
 
     // Drag-and-drop image paste into Discussion attaches base64 PNG and persists via RPC
     let img_path = tmp.path().join("mock-ui.png");
@@ -268,11 +275,7 @@ async fn keyboard_and_mouse_actions_update_daemon_and_preserve_drafts_on_sse() {
         boards_reverted[0].checkpoints.last().unwrap().kind,
         "revert"
     );
-    // Board state restored to checkpoint #1 (Q1 open again, thread cleared)
-    assert_eq!(
-        boards_reverted[0].questions[0].status,
-        piqado::board::QuestionStatus::Open
-    );
+    // Board state restored to checkpoint #1 (thread cleared)
     assert!(boards_reverted[0].questions[0].thread.is_empty());
 
     // Consciously send updated plan to active session via `S`
