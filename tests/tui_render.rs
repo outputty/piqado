@@ -93,7 +93,8 @@ fn sample_records() -> Vec<BoardRecord> {
     let mut r1 = BoardRecord::fresh(Path::new("/tmp/alpha"), "alpha-1".into()).unwrap();
     r1.apply_board(&b1);
 
-    let r2 = BoardRecord::fresh(Path::new("/tmp/beta"), "beta-2".into()).unwrap();
+    let mut r2 = BoardRecord::fresh(Path::new("/tmp/beta"), "beta-2".into()).unwrap();
+    r2.updated_at = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
     vec![r1, r2]
 }
 
@@ -136,7 +137,7 @@ fn renders_sidebar_question_section_summary_and_narrow_autocollapse() {
     assert!(app.project_picker_open);
     term.draw(|f| render(f, &mut app)).unwrap();
     let txt_proj = buffer_text(&term);
-    assert!(txt_proj.contains("Projects & Workspaces"));
+    assert!(txt_proj.contains("Projects & Worktrees"));
     assert!(txt_proj.contains("alpha"));
     assert!(txt_proj.contains("beta"));
     // Typing filters to `beta` and Enter switches to it; Esc/switch back to `alpha`
@@ -441,4 +442,93 @@ fn dragging_panel_borders_resizes_sidebar_question_answers_and_action_log() {
     assert_eq!(app.sidebar_width, 32);
     assert_eq!(app.main_col_pct, 65);
     assert_eq!(app.answers_height, None);
+}
+
+#[test]
+fn header_project_tab_open_worktrees_and_activity_sorting() {
+    let now = chrono::Utc::now();
+    let base = sample_records().remove(0);
+    let mut b_old = base.clone();
+    b_old.workspace_dir = "/tmp/demo-proj/.worktrees/wt-older".into();
+    b_old.workspace_key = "wt-older-key".into();
+    b_old.updated_at = (now - chrono::Duration::hours(3)).to_rfc3339();
+
+    let mut b_recent = base.clone();
+    b_recent.workspace_dir = "/tmp/demo-proj/.worktrees/wt-recent".into();
+    b_recent.workspace_key = "wt-recent-key".into();
+    b_recent.updated_at = (now - chrono::Duration::minutes(2)).to_rfc3339();
+
+    let mut b_other = base;
+    b_other.workspace_dir = "/tmp/other-proj/.worktrees/wt-other".into();
+    b_other.workspace_key = "wt-other-key".into();
+    b_other.updated_at = (now - chrono::Duration::days(2)).to_rfc3339();
+
+    let mut app = App::new(vec![b_old, b_recent, b_other]);
+    // Most recently active board (`wt-recent`) is selected and opened by default
+    assert_eq!(app.active_workspace_idx, 1);
+    assert_eq!(app.open_workspaces_for_active_project().len(), 1);
+
+    let groups = app.projects();
+    assert_eq!(groups[0].name, "demo-proj");
+    assert_eq!(groups[0].workspaces[0].name, "wt-recent");
+    assert_eq!(groups[0].workspaces[1].name, "wt-older");
+    assert_eq!(groups[1].name, "other-proj");
+
+    let backend = TestBackend::new(140, 36);
+    let mut term = Terminal::new(backend).unwrap();
+    term.draw(|f| render(f, &mut app)).unwrap();
+    let header_row: String = (0..140)
+        .map(|x| term.backend().buffer()[(x, 0)].symbol())
+        .collect();
+    // No "piqado" branding at top-left
+    assert!(
+        !header_row.trim_start().starts_with("piqado"),
+        "top-left should not show piqado badge: {header_row}"
+    );
+    // Project name at top-left, active worktree next to it with relative timestamp
+    assert!(header_row.contains("demo-proj"), "header: {header_row}");
+    assert!(header_row.contains("wt-recent"), "header: {header_row}");
+    assert!(
+        header_row.contains("2m"),
+        "header should show activity timestamp: {header_row}"
+    );
+    // Unopened worktree is not yet shown as a tab in the header
+    assert!(!header_row.contains("wt-older"), "header: {header_row}");
+
+    // Tab into Focus::Project (Answers -> ActionLog -> Project) and press Enter to expand picker
+    app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    assert_eq!(app.focus, Focus::ActionLog);
+    app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    assert_eq!(app.focus, Focus::Project);
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.project_picker_open);
+
+    // Move down to `wt-older` and press Enter to open it as a second worktree tab
+    app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(!app.project_picker_open);
+    assert_eq!(app.active_workspace_idx, 0);
+    let open = app.open_workspaces_for_active_project();
+    assert_eq!(open.len(), 2);
+    // Still sorted by activity descending: wt-recent (2m) before wt-older (3h)
+    assert_eq!(open[0].name, "wt-recent");
+    assert_eq!(open[1].name, "wt-older");
+
+    term.draw(|f| render(f, &mut app)).unwrap();
+    let header_row2: String = (0..140)
+        .map(|x| term.backend().buffer()[(x, 0)].symbol())
+        .collect();
+    assert!(header_row2.contains("wt-recent") && header_row2.contains("2m"));
+    assert!(header_row2.contains("wt-older") && header_row2.contains("3h"));
+
+    // Tabbing through open worktrees when Focus::Worktrees is focused
+    app.focus = Focus::Project;
+    app.select_board(1); // wt-recent (first open tab)
+    app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    assert_eq!(app.focus, Focus::Worktrees);
+    app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    assert_eq!(app.focus, Focus::Worktrees);
+    assert_eq!(app.active_workspace_idx, 0); // stepped to wt-older
+    app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    assert_eq!(app.focus, Focus::Sidebar); // moved on to Sidebar after last open worktree
 }

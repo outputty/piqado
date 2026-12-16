@@ -30,6 +30,8 @@ pub enum ComposeTarget {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Focus {
+    Project,
+    Worktrees,
     Sidebar,
     Question,
     #[default]
@@ -107,14 +109,17 @@ pub struct TextSelection {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceEntry {
     pub board_idx: usize,
+    pub workspace_key: String,
     pub name: String,
     pub open_count: usize,
+    pub updated_at: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectGroup {
     pub name: String,
     pub open_count: usize,
+    pub updated_at: String,
     pub workspaces: Vec<WorkspaceEntry>,
 }
 
@@ -144,6 +149,7 @@ pub struct LayoutAreas {
     pub resize_handles: Vec<(Rect, ResizeHandle)>,
     pub project_pill_rect: Option<Rect>,
     pub workspace_tabs: Vec<(Rect, usize)>,
+    pub add_worktree_rect: Option<Rect>,
     pub project_picker_rows: Vec<(Rect, usize)>,
     pub send_plan_button: Option<Rect>,
     pub hide_answered_rect: Option<Rect>,
@@ -166,6 +172,7 @@ pub struct LayoutAreas {
 pub struct App {
     pub boards: Vec<BoardRecord>,
     pub active_workspace_idx: usize,
+    pub open_worktrees: HashMap<String, Vec<String>>,
     pub active_page: ActivePage,
     pub focus: Focus,
     pub zoomed: bool,
@@ -217,9 +224,27 @@ pub struct App {
 
 impl App {
     pub fn new(boards: Vec<BoardRecord>) -> Self {
-        let hide_answered = boards.first().map(|b| b.hide_answered).unwrap_or(false);
+        let active_workspace_idx = boards
+            .iter()
+            .enumerate()
+            .max_by(|(i_a, a), (i_b, b)| {
+                compare_activity_asc(&a.updated_at, &b.updated_at).then_with(|| i_b.cmp(i_a))
+            })
+            .map(|(idx, _)| idx)
+            .unwrap_or(0);
+        let mut open_worktrees: HashMap<String, Vec<String>> = HashMap::new();
+        if let Some(active) = boards.get(active_workspace_idx) {
+            open_worktrees
+                .entry(active.project_name())
+                .or_default()
+                .push(active.workspace_key.clone());
+        }
+        let hide_answered = boards
+            .get(active_workspace_idx)
+            .map(|b| b.hide_answered)
+            .unwrap_or(false);
         let active_page = boards
-            .first()
+            .get(active_workspace_idx)
             .and_then(|b| {
                 b.questions
                     .first()
@@ -227,12 +252,13 @@ impl App {
             })
             .unwrap_or(ActivePage::Summary);
         let selected_checkpoint = boards
-            .first()
+            .get(active_workspace_idx)
             .map(|b| b.checkpoints.len().saturating_sub(1))
             .unwrap_or(0);
         Self {
             boards,
-            active_workspace_idx: 0,
+            active_workspace_idx,
+            open_worktrees,
             active_page,
             focus: Focus::Answers,
             zoomed: false,
@@ -401,8 +427,8 @@ impl App {
         self.project_picker_scroll = next as u16;
     }
 
-    /// Groups all boards by project name (sorted alphabetically), with workspaces inside each
-    /// project ordered `"main"` first then alphabetically.
+    /// Groups all boards by project name, with worktrees inside each project and projects
+    /// themselves sorted by last activity (`updated_at`) descending (most recently active first).
     pub fn projects(&self) -> Vec<ProjectGroup> {
         let mut by_project: HashMap<String, Vec<WorkspaceEntry>> = HashMap::new();
         for (board_idx, b) in self.boards.iter().enumerate() {
@@ -414,28 +440,132 @@ impl App {
                 .count();
             by_project.entry(project).or_default().push(WorkspaceEntry {
                 board_idx,
+                workspace_key: b.workspace_key.clone(),
                 name: ws_name,
                 open_count,
+                updated_at: b.updated_at.clone(),
             });
         }
         let mut groups: Vec<ProjectGroup> = by_project
             .into_iter()
             .map(|(name, mut workspaces)| {
                 workspaces.sort_by(|a, b| {
-                    let a_main = a.name == "main";
-                    let b_main = b.name == "main";
-                    b_main.cmp(&a_main).then_with(|| a.name.cmp(&b.name))
+                    compare_activity_asc(&b.updated_at, &a.updated_at)
+                        .then_with(|| a.name.cmp(&b.name))
                 });
                 let open_count = workspaces.iter().map(|w| w.open_count).sum();
+                let updated_at = workspaces
+                    .first()
+                    .map(|w| w.updated_at.clone())
+                    .unwrap_or_default();
                 ProjectGroup {
                     name,
                     open_count,
+                    updated_at,
                     workspaces,
                 }
             })
             .collect();
-        groups.sort_by(|a, b| a.name.cmp(&b.name));
+        groups.sort_by(|a, b| {
+            compare_activity_asc(&b.updated_at, &a.updated_at).then_with(|| a.name.cmp(&b.name))
+        });
         groups
+    }
+
+    /// Returns the currently opened worktree tabs for the active project, sorted by activity descending.
+    pub fn open_workspaces_for_active_project(&self) -> Vec<WorkspaceEntry> {
+        let Some(active) = self.current_board() else {
+            return Vec::new();
+        };
+        let proj = active.project_name();
+        let open_keys = self.open_worktrees.get(&proj);
+        let groups = self.projects();
+        let Some(group) = groups.into_iter().find(|g| g.name == proj) else {
+            return Vec::new();
+        };
+        let mut out: Vec<WorkspaceEntry> = group
+            .workspaces
+            .into_iter()
+            .filter(|w| {
+                w.board_idx == self.active_workspace_idx
+                    || open_keys.is_some_and(|keys| keys.iter().any(|k| k == &w.workspace_key))
+            })
+            .collect();
+        if out.is_empty() {
+            if let Some(first) = self
+                .projects()
+                .into_iter()
+                .find(|g| g.name == proj)
+                .and_then(|g| g.workspaces.into_iter().next())
+            {
+                out.push(first);
+            }
+        }
+        out
+    }
+
+    /// Returns true if `workspace_key` is currently open as a tab in its project.
+    pub fn is_worktree_open(&self, project: &str, workspace_key: &str) -> bool {
+        self.open_worktrees
+            .get(project)
+            .is_some_and(|keys| keys.iter().any(|k| k == workspace_key))
+    }
+
+    fn ensure_worktree_open(&mut self, board_idx: usize) {
+        if let Some(b) = self.boards.get(board_idx) {
+            let proj = b.project_name();
+            let key = b.workspace_key.clone();
+            let entry = self.open_worktrees.entry(proj).or_default();
+            if !entry.iter().any(|k| k == &key) {
+                entry.push(key);
+            }
+        }
+    }
+
+    /// Closes the active worktree tab (when >1 worktree tab is open for the active project).
+    pub fn close_active_worktree_tab(&mut self) {
+        let open = self.open_workspaces_for_active_project();
+        if open.len() <= 1 {
+            return;
+        }
+        let Some(active) = self.current_board() else {
+            return;
+        };
+        let proj = active.project_name();
+        let key = active.workspace_key.clone();
+        if let Some(keys) = self.open_worktrees.get_mut(&proj) {
+            keys.retain(|k| k != &key);
+        }
+        if let Some(next) = open
+            .iter()
+            .find(|w| w.board_idx != self.active_workspace_idx)
+        {
+            let next_idx = next.board_idx;
+            self.select_board(next_idx);
+        }
+        if self.open_workspaces_for_active_project().len() <= 1 && self.focus == Focus::Worktrees {
+            self.focus = Focus::Project;
+        }
+    }
+
+    /// Steps to the next (`delta > 0`) or previous (`delta < 0`) open worktree tab without wrapping.
+    /// Returns `true` if a tab switch occurred, or `false` if already at the boundary.
+    pub fn step_open_worktree(&mut self, delta: isize) -> bool {
+        let open = self.open_workspaces_for_active_project();
+        if open.len() <= 1 {
+            return false;
+        }
+        let pos = open
+            .iter()
+            .position(|w| w.board_idx == self.active_workspace_idx)
+            .unwrap_or(0) as isize;
+        let next = pos + delta;
+        if next < 0 || next >= open.len() as isize {
+            return false;
+        }
+        let next_idx = open[next as usize].board_idx;
+        self.select_board(next_idx);
+        true
     }
 
     /// Returns the filtered list of `ProjectGroup`s matching `self.project_picker_query`.
@@ -470,12 +600,14 @@ impl App {
             .collect()
     }
 
-    /// Switches to `board_idx` and navigates to its first open question (or first question / Summary).
+    /// Switches to `board_idx`, ensures it is open as a worktree tab in its project, and
+    /// navigates to its first open question (or first question / Summary).
     pub fn select_board(&mut self, board_idx: usize) {
         if board_idx >= self.boards.len() {
             return;
         }
         self.active_workspace_idx = board_idx;
+        self.ensure_worktree_open(board_idx);
         let next_page = self
             .boards
             .get(board_idx)
@@ -492,12 +624,28 @@ impl App {
             .get(board_idx)
             .map(|b| b.hide_answered)
             .unwrap_or(false);
+        self.selected_checkpoint = self
+            .boards
+            .get(board_idx)
+            .map(|b| b.checkpoints.len().saturating_sub(1))
+            .unwrap_or(0);
         self.set_active_page(next_page);
     }
 
-    /// Cycles workspaces within the currently active project (or across all boards if only 1 workspace).
+    /// Cycles open worktrees within the active project (or opens the next worktree in the project
+    /// when only 1 is open; falls back to cycling across all boards if the project has 1 worktree).
     pub fn cycle_workspace_in_project(&mut self) {
         if self.boards.is_empty() {
+            return;
+        }
+        let open = self.open_workspaces_for_active_project();
+        if open.len() > 1 {
+            let pos = open
+                .iter()
+                .position(|w| w.board_idx == self.active_workspace_idx)
+                .unwrap_or(0);
+            let next_idx = open[(pos + 1) % open.len()].board_idx;
+            self.select_board(next_idx);
             return;
         }
         let active_proj = self
@@ -562,6 +710,7 @@ impl App {
             self.answers_follow_focus = false;
         }
         let (off, max) = match panel {
+            Focus::Project | Focus::Worktrees => return,
             Focus::Sidebar => (&mut self.sidebar_scroll, self.sidebar_scroll_max),
             Focus::Question => (&mut self.scroll_offset, self.scroll_max),
             Focus::Answers => (&mut self.answers_scroll, self.answers_scroll_max),
@@ -592,6 +741,7 @@ impl App {
             self.answers_follow_focus = false;
         }
         let (off, max) = match self.focus {
+            Focus::Project | Focus::Worktrees => return,
             Focus::Sidebar => (&mut self.sidebar_scroll, self.sidebar_scroll_max),
             Focus::Question => (&mut self.scroll_offset, self.scroll_max),
             Focus::Answers => (&mut self.answers_scroll, self.answers_scroll_max),
@@ -614,6 +764,12 @@ impl App {
 
     pub fn active_panels(&self) -> Vec<Focus> {
         let mut panels = Vec::new();
+        if !self.boards.is_empty() {
+            panels.push(Focus::Project);
+            if self.open_workspaces_for_active_project().len() > 1 {
+                panels.push(Focus::Worktrees);
+            }
+        }
         if !self.is_sidebar_collapsed(self.layout.sidebar_area.width.max(100)) {
             panels.push(Focus::Sidebar);
         }
@@ -733,6 +889,18 @@ impl App {
             } else {
                 self.active_workspace_idx = 0;
             }
+        }
+        let live_keys: HashSet<&str> = self
+            .boards
+            .iter()
+            .map(|b| b.workspace_key.as_str())
+            .collect();
+        for keys in self.open_worktrees.values_mut() {
+            keys.retain(|k| live_keys.contains(k.as_str()));
+        }
+        self.open_worktrees.retain(|_, v| !v.is_empty());
+        if self.active_workspace_idx < self.boards.len() {
+            self.ensure_worktree_open(self.active_workspace_idx);
         }
         if let Some((hide, cp_len)) = self
             .current_board()
@@ -1075,6 +1243,7 @@ impl App {
             self.layout.answers_modal_area
         } else {
             match self.focus {
+                Focus::Project | Focus::Worktrees => None,
                 Focus::Sidebar => Some(self.layout.sidebar_area),
                 Focus::Question => self.layout.question_area,
                 Focus::Answers => self.layout.answers_area,
@@ -1278,10 +1447,19 @@ impl App {
                 }
             }
             KeyCode::Tab => {
+                if self.focus == Focus::Worktrees && self.step_open_worktree(1) {
+                    return None;
+                }
                 self.rotate_focus(1);
             }
             KeyCode::BackTab => {
+                if self.focus == Focus::Worktrees && self.step_open_worktree(-1) {
+                    return None;
+                }
                 self.rotate_focus(-1);
+            }
+            KeyCode::Char('x') if self.focus == Focus::Worktrees => {
+                self.close_active_worktree_tab();
             }
             KeyCode::Char('z') => {
                 self.zoomed = !self.zoomed;
@@ -1298,13 +1476,39 @@ impl App {
                 }
             }
             KeyCode::Left => {
+                if self.focus == Focus::Worktrees {
+                    let open = self.open_workspaces_for_active_project();
+                    if open.len() > 1 {
+                        let pos = open
+                            .iter()
+                            .position(|w| w.board_idx == self.active_workspace_idx)
+                            .unwrap_or(0);
+                        let prev_idx = open[(pos + open.len() - 1) % open.len()].board_idx;
+                        self.select_board(prev_idx);
+                        return None;
+                    }
+                }
                 self.rotate_focus(-1);
             }
             KeyCode::Right => {
+                if self.focus == Focus::Worktrees {
+                    let open = self.open_workspaces_for_active_project();
+                    if open.len() > 1 {
+                        let pos = open
+                            .iter()
+                            .position(|w| w.board_idx == self.active_workspace_idx)
+                            .unwrap_or(0);
+                        let next_idx = open[(pos + 1) % open.len()].board_idx;
+                        self.select_board(next_idx);
+                        return None;
+                    }
+                }
                 self.rotate_focus(1);
             }
             KeyCode::Char(' ') => {
-                if matches!(self.active_page, ActivePage::Question(_)) {
+                if self.focus == Focus::Project {
+                    self.open_project_picker();
+                } else if matches!(self.active_page, ActivePage::Question(_)) {
                     return self.toggle_and_persist_option(self.focused_option);
                 }
             }
@@ -1312,7 +1516,10 @@ impl App {
                 return self.answer_or_submit_focused();
             }
             KeyCode::Enter => match self.focus {
-                Focus::Sidebar => {
+                Focus::Project => {
+                    self.open_project_picker();
+                }
+                Focus::Worktrees | Focus::Sidebar => {
                     self.focus = if matches!(self.active_page, ActivePage::Question(_)) {
                         Focus::Answers
                     } else {
@@ -1351,6 +1558,14 @@ impl App {
                 self.scroll_active_panel(-2);
             }
             KeyCode::Down | KeyCode::Char('j') => match self.focus {
+                Focus::Project => self.open_project_picker(),
+                Focus::Worktrees => {
+                    self.focus = if matches!(self.active_page, ActivePage::Question(_)) {
+                        Focus::Answers
+                    } else {
+                        Focus::Question
+                    };
+                }
                 Focus::Sidebar => self.move_sidebar(1),
                 Focus::Answers => {
                     let count = self.current_question_option_count();
@@ -1371,6 +1586,7 @@ impl App {
                 Focus::Question => self.scroll_by(1),
             },
             KeyCode::Up | KeyCode::Char('k') => match self.focus {
+                Focus::Project | Focus::Worktrees => {}
                 Focus::Sidebar => self.move_sidebar(-1),
                 Focus::Answers => {
                     let count = self.current_question_option_count();
@@ -1771,6 +1987,13 @@ impl App {
             }
         }
 
+        if let Some(rect) = self.layout.add_worktree_rect {
+            if hit(rect) {
+                self.open_project_picker();
+                return None;
+            }
+        }
+
         for &(rect, ws_idx) in &self.layout.workspace_tabs {
             if hit(rect) {
                 self.select_board(ws_idx);
@@ -1947,5 +2170,39 @@ pub(crate) fn normalize_points(a: (u16, u16), b: (u16, u16)) -> ((u16, u16), (u1
         (a, b)
     } else {
         (b, a)
+    }
+}
+
+/// Compares two RFC 3339 activity timestamps in ascending chronological order (older < newer),
+/// falling back to lexicographical order if either timestamp cannot be parsed.
+pub(crate) fn compare_activity_asc(a: &str, b: &str) -> std::cmp::Ordering {
+    match (
+        chrono::DateTime::parse_from_rfc3339(a),
+        chrono::DateTime::parse_from_rfc3339(b),
+    ) {
+        (Ok(ta), Ok(tb)) => ta.cmp(&tb),
+        _ => a.cmp(b),
+    }
+}
+
+/// Formats an RFC 3339 timestamp as a compact relative activity label (`now`, `2m`, `3h`, `5d`, `2mo`).
+pub fn format_relative_time(iso: &str) -> String {
+    let Ok(ts) = chrono::DateTime::parse_from_rfc3339(iso) else {
+        return String::new();
+    };
+    let secs = chrono::Utc::now()
+        .signed_duration_since(ts.with_timezone(&chrono::Utc))
+        .num_seconds()
+        .max(0);
+    if secs < 60 {
+        "now".to_string()
+    } else if secs < 3600 {
+        format!("{}m", secs / 60)
+    } else if secs < 86_400 {
+        format!("{}h", secs / 3600)
+    } else if secs < 86_400 * 30 {
+        format!("{}d", secs / 86_400)
+    } else {
+        format!("{}mo", secs / (86_400 * 30))
     }
 }

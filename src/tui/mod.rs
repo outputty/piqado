@@ -295,21 +295,14 @@ fn capture_and_highlight(frame: &mut Frame, app: &mut App) {
 fn render_workspace_header(frame: &mut Frame, area: Rect, app: &mut App) {
     app.layout.project_pill_rect = None;
     app.layout.workspace_tabs.clear();
+    app.layout.add_worktree_rect = None;
     app.layout.send_plan_button = None;
 
-    let mut spans = vec![Span::styled(
-        " piqado ",
-        Style::default()
-            .fg(Color::Black)
-            .bg(Color::White)
-            .add_modifier(Modifier::BOLD),
-    )];
-    spans.push(Span::styled(" │ ", Style::default().fg(Color::DarkGray)));
-
-    let mut x = area.x.saturating_add(11);
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut x = area.x;
     if app.boards.is_empty() {
         spans.push(Span::styled(
-            "No active projects",
+            " No active projects",
             Style::default().fg(Color::DarkGray),
         ));
         frame.render_widget(Paragraph::new(Line::from(spans)), area);
@@ -349,37 +342,57 @@ fn render_workspace_header(frame: &mut Frame, area: Rect, app: &mut App) {
     let max_left_x = area.x + area.width.saturating_sub(right_reserved);
 
     if let Some(group) = active_group {
+        let proj_focused =
+            app.focus == Focus::Project && !app.is_composing() && !app.discussion_open;
+        let arrow = if proj_focused { "▸" } else { "▾" };
         let proj_label = match (group.open_count > 0, other_projects > 0) {
             (true, true) => format!(
-                " ▾ {} ({}) [+{}] ",
+                " {arrow} {} ({}) [+{}] ",
                 group.name, group.open_count, other_projects
             ),
-            (true, false) => format!(" ▾ {} ({}) ", group.name, group.open_count),
-            (false, true) => format!(" ▾ {} [+{}] ", group.name, other_projects),
-            (false, false) => format!(" ▾ {} ", group.name),
+            (true, false) => format!(" {arrow} {} ({}) ", group.name, group.open_count),
+            (false, true) => format!(" {arrow} {} [+{}] ", group.name, other_projects),
+            (false, false) => format!(" {arrow} {} ", group.name),
         };
         let pw = proj_label.chars().count() as u16;
         if x + pw <= max_left_x {
             app.layout.project_pill_rect = Some(Rect::new(x, area.y, pw, 1));
             x = x.saturating_add(pw);
-            spans.push(Span::styled(
-                proj_label,
+            let proj_style = if proj_focused {
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD)
+            } else {
                 Style::default()
                     .fg(Color::Black)
                     .bg(Color::Magenta)
-                    .add_modifier(Modifier::BOLD),
-            ));
+                    .add_modifier(Modifier::BOLD)
+            };
+            spans.push(Span::styled(proj_label, proj_style));
             spans.push(Span::styled(" │ ", Style::default().fg(Color::DarkGray)));
             x = x.saturating_add(3);
         }
 
+        let open_ws = app.open_workspaces_for_active_project();
+        let wt_focused =
+            app.focus == Focus::Worktrees && !app.is_composing() && !app.discussion_open;
         let mut hidden_ws = 0usize;
-        for ws in &group.workspaces {
-            let ws_label = if ws.open_count > 0 {
-                format!(" {} ({}) ", ws.name, ws.open_count)
+        for ws in &open_ws {
+            let rel = app::format_relative_time(&ws.updated_at);
+            let is_active = ws.board_idx == app.active_workspace_idx;
+            let prefix = if is_active && wt_focused { "▸ " } else { "" };
+            let count_part = if ws.open_count > 0 {
+                format!(" ({})", ws.open_count)
             } else {
-                format!(" {} ", ws.name)
+                String::new()
             };
+            let ts_part = if rel.is_empty() {
+                String::new()
+            } else {
+                format!(" · {rel}")
+            };
+            let ws_label = format!(" {prefix}{}{count_part}{ts_part} ", ws.name);
             let w = ws_label.chars().count() as u16;
             if x + w + 1 > max_left_x {
                 hidden_ws += 1;
@@ -390,23 +403,48 @@ fn render_workspace_header(frame: &mut Frame, area: Rect, app: &mut App) {
                 .push((Rect::new(x, area.y, w, 1), ws.board_idx));
             x = x.saturating_add(w + 1);
 
-            let style = if ws.board_idx == app.active_workspace_idx {
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD)
+            if is_active {
+                let bg = if wt_focused {
+                    Color::Yellow
+                } else {
+                    Color::Cyan
+                };
+                spans.push(Span::styled(
+                    ws_label,
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(bg)
+                        .add_modifier(Modifier::BOLD),
+                ));
             } else {
-                Style::default().fg(Color::Gray)
-            };
-            spans.push(Span::styled(ws_label, style));
+                let name_part = format!(" {}{count_part}", ws.name);
+                spans.push(Span::styled(name_part, Style::default().fg(Color::White)));
+                if !ts_part.is_empty() {
+                    spans.push(Span::styled(ts_part, Style::default().fg(Color::DarkGray)));
+                }
+                spans.push(Span::raw(" "));
+            }
             spans.push(Span::raw(" "));
         }
         if hidden_ws > 0 {
-            let more = format!("+{hidden_ws}");
+            let more = format!("+{hidden_ws} ");
             let mw = more.chars().count() as u16;
             if x + mw <= max_left_x {
                 spans.push(Span::styled(more, Style::default().fg(Color::DarkGray)));
                 x = x.saturating_add(mw);
+            }
+        }
+        let has_more_worktrees = group.workspaces.len() > open_ws.len() || other_projects > 0;
+        if has_more_worktrees {
+            let add_label = " + ";
+            let aw = add_label.chars().count() as u16;
+            if x + aw <= max_left_x {
+                app.layout.add_worktree_rect = Some(Rect::new(x, area.y, aw, 1));
+                x = x.saturating_add(aw);
+                spans.push(Span::styled(
+                    add_label,
+                    Style::default().fg(Color::DarkGray),
+                ));
             }
         }
     }
@@ -434,7 +472,7 @@ fn render_project_picker(frame: &mut Frame, full: Rect, app: &mut App) {
 
     let block = Block::default()
         .title(Line::from(Span::styled(
-            " Projects & Workspaces  [Type to filter • ↑↓ move • Enter select • Esc close] ",
+            " Projects & Worktrees  [Type to filter • ↑↓ move • Enter open • Esc close] ",
             Style::default()
                 .fg(Color::Magenta)
                 .add_modifier(Modifier::BOLD),
@@ -513,15 +551,28 @@ fn render_project_picker(frame: &mut Frame, full: Rect, app: &mut App) {
         for ws in &group.workspaces {
             let is_selected = selectable_idx == app.project_picker_selected;
             let is_active = ws.board_idx == app.active_workspace_idx;
+            let is_open_tab = app.is_worktree_open(&group.name, &ws.workspace_key);
             if is_selected {
                 selected_line_idx = lines.len();
             }
             let cursor = if is_selected { "▸" } else { " " };
-            let active_dot = if is_active { "●" } else { " " };
+            let active_dot = if is_active {
+                "●"
+            } else if is_open_tab {
+                "○"
+            } else {
+                " "
+            };
             let open_tag = if ws.open_count > 0 {
                 format!(" ({} open)", ws.open_count)
             } else {
                 String::new()
+            };
+            let rel = app::format_relative_time(&ws.updated_at);
+            let ts_tag = if rel.is_empty() {
+                String::new()
+            } else {
+                format!("  · {rel}")
             };
             let style = if is_selected {
                 Style::default()
@@ -538,6 +589,7 @@ fn render_project_picker(frame: &mut Frame, full: Rect, app: &mut App) {
             lines.push(Line::from(vec![
                 Span::styled(format!("  {cursor} {active_dot} {}", ws.name), style),
                 Span::styled(open_tag, Style::default().fg(Color::DarkGray)),
+                Span::styled(ts_tag, Style::default().fg(Color::DarkGray)),
             ]));
             selectable_idx += 1;
         }
@@ -616,6 +668,16 @@ fn render_toolbar(frame: &mut Frame, area: Rect, app: &App) {
         (
             " ZOOMED ",
             " z/Esc restore • Shift+↑↓ scroll • y/drag copy • Tab panel • i discussion • S send plan • q quit",
+        )
+    } else if app.focus == Focus::Project {
+        (
+            " PROJECT ",
+            " Enter/Space/↓ expand worktrees • Tab next • w switch worktree • S send plan • q quit",
+        )
+    } else if app.focus == Focus::Worktrees {
+        (
+            " WORKTREES ",
+            " Tab/←→ switch worktree • x close tab • p open more • Enter enter board • S send plan • q quit",
         )
     } else if app.focus == Focus::ActionLog {
         (
