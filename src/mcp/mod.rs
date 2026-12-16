@@ -156,6 +156,22 @@ impl PiqadoMcpServer {
         explicit: Option<&str>,
         context: &RequestContext<RoleServer>,
     ) -> PathBuf {
+        let ws = self.resolve_workspace_path(explicit, context).await;
+        if let BoardBackend::InProcess(ref state) = self.backend {
+            if crate::agents::sampling::peer_supports_sampling(&context.peer) {
+                state
+                    .register_sampling_peer(&ws, context.peer.clone())
+                    .await;
+            }
+        }
+        ws
+    }
+
+    async fn resolve_workspace_path(
+        &self,
+        explicit: Option<&str>,
+        context: &RequestContext<RoleServer>,
+    ) -> PathBuf {
         if let Some(ws) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
             return PathBuf::from(ws);
         }
