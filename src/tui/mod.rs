@@ -89,6 +89,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     app.layout.composer_area = None;
     app.layout.answer_composer_area = None;
     app.layout.resize_handles.clear();
+    app.layout.url_links.clear();
 
     if app.is_welcome_screen() {
         app.layout.sidebar_area = Rect::default();
@@ -1106,8 +1107,37 @@ pub async fn execute_action(
         TuiAction::CopyText(text) => {
             copy_to_clipboard(&text);
         }
+        TuiAction::OpenUrl(url) => {
+            open_url(&url);
+        }
     }
     Ok(false)
+}
+
+/// Opens an `http://` or `https://` URL in the user's default browser without blocking the TUI.
+fn open_url(url: &str) {
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    let candidates: &[(&str, &[&str])] = &[("open", &[url])];
+    #[cfg(target_os = "windows")]
+    let candidates: &[(&str, &[&str])] = &[("cmd", &["/C", "start", "", url])];
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    let candidates: &[(&str, &[&str])] = &[("xdg-open", &[url]), ("gio", &["open", url])];
+
+    for (cmd, args) in candidates {
+        if Command::new(cmd)
+            .args(*args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok()
+        {
+            break;
+        }
+    }
 }
 
 /// Copies `text` to the terminal clipboard via OSC 52 and opportunistically mirrors to a system

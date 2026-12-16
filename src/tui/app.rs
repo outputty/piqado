@@ -96,6 +96,7 @@ pub enum TuiAction {
         workspace_dir: PathBuf,
     },
     CopyText(String),
+    OpenUrl(String),
     Quit,
 }
 
@@ -158,6 +159,7 @@ pub struct LayoutAreas {
     pub archive_rect: Option<Rect>,
     pub sidebar_items: Vec<(Rect, SidebarItem)>,
     pub breadcrumb_links: Vec<(Rect, ActivePage)>,
+    pub url_links: Vec<(Rect, String)>,
     pub option_rows: Vec<(Rect, usize)>,
     pub answers_modal_option_rows: Vec<(Rect, usize)>,
     pub answer_button: Option<Rect>,
@@ -2156,6 +2158,14 @@ impl App {
                 self.set_active_page(page.clone());
                 return None;
             }
+        }
+
+        if let Some((_, url)) = self.layout.url_links.iter().find(|(rect, _)| hit(*rect)) {
+            let url = url.clone();
+            self.focus = Focus::Question;
+            self.drag_anchor = None;
+            self.status_message = Some(format!("Opened {url}"));
+            return Some(TuiAction::OpenUrl(url));
         }
 
         for &(rect, opt_idx) in &self.layout.option_rows {

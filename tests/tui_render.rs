@@ -554,3 +554,107 @@ fn header_project_tab_open_worktrees_and_activity_sorting() {
     assert_eq!(app.focus, Focus::Sidebar);
     assert_eq!(app.active_workspace_idx, 1);
 }
+
+#[test]
+fn summary_before_after_padding_and_clickable_pr_urls() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use piqado::tui::app::TuiAction;
+
+    let mut board = QuestionBoard::new();
+    board.write_summary(
+        vec![TicketSummary {
+            title: "Idiomatic Ratatui TUI State Machine".into(),
+            url: Some("https://github.com/outputty/piqado/pull/12".into()),
+            problem: "Loose boolean flags allowed invalid states.".into(),
+            solution: "Introduced InputMode enum and tui-textarea-2.".into(),
+            end_state: None,
+            architecture: None,
+            before: Some(
+                "pub composer_focused: bool,\npub drafts: HashMap<String, String>,".into(),
+            ),
+            after: Some("pub mode: InputMode,\npub drafts: HashMap<String, TextArea>,".into()),
+            language: Some("rust".into()),
+        }],
+        Some("Q1".into()),
+    );
+    let mut records = sample_records();
+    records[0].apply_board(&board);
+
+    let mut app = App::new(records);
+    app.active_page = ActivePage::Summary;
+    let mut term = Terminal::new(TestBackend::new(120, 32)).unwrap();
+    term.draw(|f| render(f, &mut app)).unwrap();
+
+    // Check rendered lines inside the summary container for padding around Before/After.
+    let q_area = app.layout.question_area.unwrap();
+    let rows: Vec<String> = (q_area.y + 1..q_area.y + q_area.height - 1)
+        .map(|y| {
+            (q_area.x + 1..q_area.x + q_area.width - 1)
+                .map(|x| term.backend().buffer()[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect();
+
+    let sol_idx = rows.iter().position(|r| r.contains("Solution:")).unwrap();
+    let before_idx = rows.iter().position(|r| r.contains("Before:")).unwrap();
+    let before_code_idx = rows
+        .iter()
+        .position(|r| r.contains("pub composer_focused"))
+        .unwrap();
+    let after_idx = rows.iter().position(|r| r.contains("After:")).unwrap();
+    let after_code_idx = rows
+        .iter()
+        .position(|r| r.contains("pub mode: InputMode"))
+        .unwrap();
+
+    // Blank line between Solution and Before:
+    assert!(before_idx >= sol_idx + 2, "rows:\n{}", rows.join("\n"));
+    assert!(
+        rows[before_idx - 1].trim().is_empty(),
+        "expected blank row before Before:, got {:?}",
+        rows[before_idx - 1]
+    );
+    // Blank line between Before code block and After:
+    assert!(
+        after_idx >= before_code_idx + 3,
+        "rows:\n{}",
+        rows.join("\n")
+    );
+    assert!(
+        rows[after_idx - 1].trim().is_empty(),
+        "expected blank row before After:, got {:?}",
+        rows[after_idx - 1]
+    );
+    // Code lines are indented further than Before:/After: labels
+    let before_col = rows[before_idx].find("Before:").unwrap();
+    let before_code_col = rows[before_code_idx].find("pub composer_focused").unwrap();
+    assert!(
+        before_code_col > before_col,
+        "Before code should be indented past label"
+    );
+    let after_col = rows[after_idx].find("After:").unwrap();
+    let after_code_col = rows[after_code_idx].find("pub mode: InputMode").unwrap();
+    assert!(
+        after_code_col > after_col,
+        "After code should be indented past label"
+    );
+
+    // PR URL is registered as a clickable link and clicking it emits TuiAction::OpenUrl.
+    assert_eq!(app.layout.url_links.len(), 1);
+    let (url_rect, url) = app.layout.url_links[0].clone();
+    assert_eq!(url, "https://github.com/outputty/piqado/pull/12");
+
+    let click = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: url_rect.x + 2,
+        row: url_rect.y,
+        modifiers: KeyModifiers::NONE,
+    };
+    let act = app.handle_mouse(click);
+    assert_eq!(
+        act,
+        Some(TuiAction::OpenUrl(
+            "https://github.com/outputty/piqado/pull/12".into()
+        ))
+    );
+}
