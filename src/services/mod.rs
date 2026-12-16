@@ -1,6 +1,7 @@
 pub mod projects;
 pub mod questions;
 pub mod sessions;
+pub mod skills;
 pub mod tasks;
 
 use std::sync::Arc;
@@ -11,6 +12,7 @@ use crate::ports::{EventBus, Storage};
 pub use projects::ProjectService;
 pub use questions::QuestionService;
 pub use sessions::{SessionService, DEFAULT_GRACE_PERIOD};
+pub use skills::{BundledSkill, SkillFileEntry, SkillService};
 pub use tasks::TaskService;
 
 /// Composable container wiring distinct v2 application services over shared ports.

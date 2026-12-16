@@ -97,7 +97,7 @@ async fn streamable_http_negotiates_2026_07_28_discover_listen_roots_header_and_
     // server/discover
     let discovered = client.discover(RequestMetaObject::default()).await.unwrap();
     assert!(discovered.capabilities.tools.is_some());
-    assert_eq!(client.list_all_tools().await.unwrap().len(), 8);
+    assert_eq!(client.list_all_tools().await.unwrap().len(), 10);
 
     // subscriptions/listen
     let mut sub = client.listen(SubscriptionFilter::default()).await.unwrap();
@@ -212,7 +212,7 @@ async fn stdio_shim_negotiates_2026_07_28_and_derives_workspace() {
 
     let discovered = client.discover(RequestMetaObject::default()).await.unwrap();
     assert!(discovered.capabilities.tools.is_some());
-    assert_eq!(client.list_all_tools().await.unwrap().len(), 8);
+    assert_eq!(client.list_all_tools().await.unwrap().len(), 10);
 
     let mut sub = client.listen(SubscriptionFilter::default()).await.unwrap();
     sub.cancel().await.unwrap();

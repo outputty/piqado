@@ -280,7 +280,11 @@ async fn rpc(
     }
 }
 
-fn dispatch(services: &ServiceRegistry, method: &str, params: Value) -> Result<Value, DomainError> {
+pub fn dispatch(
+    services: &ServiceRegistry,
+    method: &str,
+    params: Value,
+) -> Result<Value, DomainError> {
     match method {
         // --- Projects ---
         "project.upsert" => {
