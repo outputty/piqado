@@ -470,6 +470,34 @@ impl QuestionBoard {
         });
     }
 
+    /// Records the linked session's reply to an unanswered user steering message in Discussion.
+    pub fn add_steer_reply(&mut self, text: impl Into<String>) -> bool {
+        let waiting_for_reply = self
+            .summary
+            .thread
+            .last()
+            .is_some_and(|m| m.from == MessageFrom::User);
+        if !waiting_for_reply {
+            return false;
+        }
+        let reply = text.into();
+        if reply.trim().is_empty() {
+            return false;
+        }
+        self.summary.thread.push(ThreadMessage {
+            from: MessageFrom::Session,
+            text: reply,
+            at: Some(Utc::now().to_rfc3339()),
+            summary: None,
+            summary_shape: None,
+            choices: None,
+            multiple: None,
+            picked: None,
+            images: Vec::new(),
+        });
+        true
+    }
+
     pub fn summarize_steer(&mut self, round: usize, summary: impl Into<String>) {
         let summary_str = summary.into();
         let rounds = split_rounds(&self.summary.thread);

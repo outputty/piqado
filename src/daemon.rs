@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::routing::{get, post};
@@ -305,11 +305,27 @@ async fn handle_health(
     }))
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct EventsQuery {
+    workspace: Option<String>,
+}
+
 async fn handle_events(
     State(state): State<DaemonState>,
+    Query(query): Query<EventsQuery>,
     headers: HeaderMap,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, StatusCode> {
     check_bearer(&headers, &state.token)?;
+    let filter_workspace = query
+        .workspace
+        .or_else(|| {
+            headers
+                .get("x-piqado-workspace")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_string())
+        })
+        .and_then(|ws| workspace_key(Path::new(&ws)).ok().map(|(_, key)| key));
+
     let rx = state.events.subscribe();
     let initial = stream::once(async {
         let evt = DaemonEvent {
@@ -322,8 +338,13 @@ async fn handle_events(
             .event("connected")
             .data(serde_json::to_string(&evt).unwrap_or_default()))
     });
-    let live = BroadcastStream::new(rx).filter_map(|msg| match msg {
+    let live = BroadcastStream::new(rx).filter_map(move |msg| match msg {
         Ok(evt) => {
+            if let Some(ref want_key) = filter_workspace {
+                if evt.workspace_key.as_deref() != Some(want_key.as_str()) {
+                    return None;
+                }
+            }
             let data = serde_json::to_string(&evt).unwrap_or_default();
             Some(Ok(Event::default().event(evt.kind).data(data)))
         }
@@ -361,6 +382,33 @@ fn dispatch_rpc(
         "board.list" => {
             let boards = state.store.list_boards()?;
             Ok(serde_json::to_value(boards)?)
+        }
+        "board.status" => {
+            #[derive(Deserialize)]
+            struct P {
+                #[serde(alias = "workspace")]
+                workspace_dir: PathBuf,
+            }
+            let p: P = serde_json::from_value(params)?;
+            let record = state.store.load_or_create(&p.workspace_dir)?;
+            let board = record.to_board();
+            let counts = board.count_open();
+            let mut questions = serde_json::Map::new();
+            for q in &record.questions {
+                questions.insert(
+                    q.code.clone(),
+                    serde_json::json!({
+                        "code": q.code,
+                        "optionCount": q.options.len(),
+                    }),
+                );
+            }
+            Ok(serde_json::json!({
+                "total": record.questions.len(),
+                "open": counts.open,
+                "blocking": counts.blocking,
+                "questions": questions,
+            }))
         }
         "board.get" => {
             #[derive(Deserialize)]
@@ -565,6 +613,7 @@ fn dispatch_rpc(
         "board.steer" => {
             #[derive(Deserialize)]
             struct P {
+                #[serde(alias = "workspace")]
                 workspace_dir: PathBuf,
                 text: String,
                 #[serde(default)]
@@ -579,6 +628,8 @@ fn dispatch_rpc(
             } else {
                 truncate_summary(&p.text, 40)
             };
+            let steer_text = p.text.clone();
+            let steer_images = p.images.clone();
             board.add_steer_with_images(p.text, p.images);
             let summary = board.summary_snapshot();
             record.apply_board(&board);
@@ -586,8 +637,35 @@ fn dispatch_rpc(
             state
                 .store
                 .append_checkpoint(&record, "steer", &format!("Steered: {preview}"))?;
+            let _ = state.events.send(DaemonEvent {
+                kind: "summary_steer".to_string(),
+                workspace_key: Some(record.workspace_key.clone()),
+                board_id: Some(record.board_id.clone()),
+                data: serde_json::json!({
+                    "text": steer_text,
+                    "images": steer_images,
+                }),
+            });
             emit_board_updated(state, &record, "summary_steered");
             Ok(serde_json::to_value(summary)?)
+        }
+        "summary.update" => {
+            #[derive(Deserialize)]
+            struct P {
+                #[serde(alias = "workspace")]
+                workspace_dir: PathBuf,
+                reply: String,
+            }
+            let p: P = serde_json::from_value(params)?;
+            let mut record = state.store.load_or_create(&p.workspace_dir)?;
+            let mut board = record.to_board();
+            let appended = board.add_steer_reply(p.reply);
+            if appended {
+                record.apply_board(&board);
+                state.store.save(&record)?;
+                emit_board_updated(state, &record, "summary_replied");
+            }
+            Ok(serde_json::json!({ "ok": true, "appended": appended }))
         }
         "board.add_message" => {
             #[derive(Deserialize)]
