@@ -29,7 +29,7 @@ pub fn render_mermaid_with_width(source: &str, max_width: Option<usize>) -> Opti
         }
     }
 
-    let lines: Vec<String> = rendered
+    let raw_lines: Vec<String> = rendered
         .lines()
         .map(|l| match max_width {
             Some(limit) if limit > 0 && l.chars().count() > limit => {
@@ -38,11 +38,27 @@ pub fn render_mermaid_with_width(source: &str, max_width: Option<usize>) -> Opti
             _ => l.to_owned(),
         })
         .collect();
+    let lines = compact_vertical_connectors(raw_lines);
     if lines.is_empty() {
         None
     } else {
         Some(lines)
     }
+}
+
+/// Collapses runs of identical pure-vertical connector lines (containing only spaces and `│`/`|`)
+/// to a single line so vertical (`TD`/`TB`) Mermaid graphs stay compact instead of vertically stretched.
+fn compact_vertical_connectors(lines: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    for line in lines {
+        let is_connector = line.chars().any(|c| c == '│' || c == '|')
+            && line.chars().all(|c| c == ' ' || c == '│' || c == '|');
+        if is_connector && out.last().is_some_and(|prev| prev == &line) {
+            continue;
+        }
+        out.push(line);
+    }
+    out
 }
 
 fn horizontal_to_vertical(source: &str) -> Option<String> {
