@@ -1,5 +1,3 @@
-use std::path::Path;
-
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -8,10 +6,10 @@ use ratatui::Frame;
 
 use crate::board::QuestionStatus;
 use crate::tui::app::{ActivePage, App, Focus, SidebarItem};
+use crate::tui::render_scrollable_lines;
 
 pub fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut App) {
     app.layout.sidebar_area = area;
-    app.layout.workspace_tabs.clear();
     app.layout.sidebar_items.clear();
     app.layout.hide_answered_rect = None;
     app.layout.archive_rect = None;
@@ -22,9 +20,9 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut App) {
         Color::DarkGray
     };
     let title = if app.zoomed && app.focus == Focus::Sidebar {
-        " piqado [zoomed - z/Esc] "
+        " Board [zoomed - z/Esc] "
     } else {
-        " piqado "
+        " Board "
     };
     let block = Block::default()
         .title(title)
@@ -41,62 +39,26 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut App) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(2), // Workspace switcher
             Constraint::Min(1),    // Tree items
             Constraint::Length(2), // Hide answered + Archive
         ])
         .split(inner);
 
-    // 1. Workspace switcher
-    let mut ws_spans = Vec::new();
-    let mut x_cursor = chunks[0].x;
-    for (idx, b) in app.boards.iter().enumerate() {
-        let name = Path::new(&b.workspace_dir)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(&b.workspace_key);
-        let label = format!(" {name} ");
-        let w = label.chars().count() as u16;
-        let style = if idx == app.active_workspace_idx {
-            Style::default()
-                .fg(Color::Black)
-                .bg(Color::Cyan)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(Color::Gray)
-        };
-        if x_cursor + w <= chunks[0].x + chunks[0].width {
-            app.layout
-                .workspace_tabs
-                .push((Rect::new(x_cursor, chunks[0].y, w, 1), idx));
-        }
-        x_cursor = x_cursor.saturating_add(w + 1);
-        ws_spans.push(Span::styled(label, style));
-        ws_spans.push(Span::raw(" "));
-    }
-    if ws_spans.is_empty() {
-        ws_spans.push(Span::styled(
-            "No workspaces",
-            Style::default().fg(Color::DarkGray),
-        ));
-    }
-    frame.render_widget(Paragraph::new(Line::from(ws_spans)), chunks[0]);
-
-    // 2. Tree items: ★ Summary, Sections, indented Q1/Q1a/Q1aa
+    // 1. Tree items: ★ Summary, Sections, indented Q1/Q1a/Q1aa
     let items = app.visible_sidebar_items();
     let board_opt = app.current_board().map(|r| r.to_board());
     let mut lines = Vec::new();
     for (row_idx, item) in items.iter().enumerate() {
-        if row_idx as u16 >= chunks[1].height {
-            break;
+        let visible_row = (row_idx as isize) - (app.sidebar_scroll as isize);
+        if visible_row >= 0 && (visible_row as u16) < chunks[0].height {
+            let rect = Rect::new(
+                chunks[0].x,
+                chunks[0].y + visible_row as u16,
+                chunks[0].width,
+                1,
+            );
+            app.layout.sidebar_items.push((rect, item.clone()));
         }
-        let rect = Rect::new(
-            chunks[1].x,
-            chunks[1].y + row_idx as u16,
-            chunks[1].width,
-            1,
-        );
-        app.layout.sidebar_items.push((rect, item.clone()));
 
         let is_active = match (item, &app.active_page) {
             (SidebarItem::Summary, ActivePage::Summary) => true,
@@ -148,24 +110,30 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut App) {
         };
         lines.push(line);
     }
-    frame.render_widget(Paragraph::new(lines), chunks[1]);
+    render_scrollable_lines(
+        frame,
+        chunks[0],
+        &mut app.sidebar_scroll,
+        &mut app.sidebar_scroll_max,
+        lines,
+    );
 
-    // 3. Footer toggles: Hide answered + Archive
+    // 2. Footer toggles: Hide answered + Archive
     let check = if app.hide_answered { "[x]" } else { "[ ]" };
     let hide_label = format!("{check} Hide answered");
     let hide_rect = Rect::new(
-        chunks[2].x,
-        chunks[2].y,
-        (hide_label.chars().count() as u16).min(chunks[2].width),
+        chunks[1].x,
+        chunks[1].y,
+        (hide_label.chars().count() as u16).min(chunks[1].width),
         1,
     );
     app.layout.hide_answered_rect = Some(hide_rect);
 
     let archive_label = "[Archive]";
     let arch_rect = Rect::new(
-        chunks[2].x,
-        chunks[2].y + 1,
-        (archive_label.chars().count() as u16).min(chunks[2].width),
+        chunks[1].x,
+        chunks[1].y + 1,
+        (archive_label.chars().count() as u16).min(chunks[1].width),
         1,
     );
     app.layout.archive_rect = Some(arch_rect);
@@ -178,6 +146,6 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut App) {
                 Style::default().fg(Color::DarkGray),
             )),
         ]),
-        chunks[2],
+        chunks[1],
     );
 }

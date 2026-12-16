@@ -173,6 +173,56 @@ async fn keyboard_and_mouse_actions_update_daemon_and_preserve_drafts_on_sse() {
         TuiAction::Answer { ref answer, .. } if answer == "B. Async-std"
     ));
 
+    // Drag-and-drop image paste into Discussion attaches base64 PNG and persists via RPC
+    let img_path = tmp.path().join("mock-ui.png");
+    fs::write(&img_path, [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]).unwrap();
+    kb_app.handle_paste(format!("'{}'", img_path.display()));
+    assert_eq!(kb_app.current_images().len(), 1);
+    assert_eq!(kb_app.current_images()[0].mime_type, "image/png");
+    for ch in "check this mockup".chars() {
+        kb_app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    let msg_act = kb_app
+        .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+        .expect("Enter should send Discussion message with image");
+    assert!(matches!(
+        msg_act,
+        TuiAction::AskAgent { ref images, .. } if images.len() == 1 && images[0].mime_type == "image/png"
+    ));
+    execute_action(&client, msg_act).await.unwrap();
+
+    let boards_img: Vec<BoardRecord> = serde_json::from_value(
+        client
+            .rpc("board.list", serde_json::json!({}))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let last_msg = boards_img[0].questions[0].thread.last().unwrap();
+    assert_eq!(last_msg.text, "check this mockup");
+    assert_eq!(last_msg.images.len(), 1);
+    assert_eq!(last_msg.images[0].mime_type, "image/png");
+    assert!(!last_msg.images[0].data_base64.is_empty());
+
+    // Shift+Enter inserts newline in Summary steering input
+    kb_app.set_active_page(ActivePage::Summary);
+    kb_app.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
+    for ch in "line 1".chars() {
+        kb_app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    kb_app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+    for ch in "line 2".chars() {
+        kb_app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    assert_eq!(kb_app.composer_height(), 4);
+    let steer_act = kb_app
+        .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+        .expect("Enter should submit multiline steer");
+    assert!(matches!(
+        steer_act,
+        TuiAction::Steer { ref text, .. } if text == "line 1\nline 2"
+    ));
+
     let _ = shutdown.send(());
     handle.abort();
 }

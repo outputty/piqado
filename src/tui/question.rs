@@ -1,7 +1,7 @@
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Padding, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Padding, Paragraph};
 use ratatui::Frame;
 
 use crate::board::{MessageFrom, Question, QuestionBoard, QuestionStatus};
@@ -71,19 +71,35 @@ pub fn render_question_page(
         } else {
             Style::default().fg(Color::White)
         };
-        answer_lines.push(Line::from(Span::styled(
-            format!("{cursor} {marker} {letter}. {}{excl_note}", opt.label),
-            style,
-        )));
-        if let Some(ref detail) = opt.detail {
-            answer_lines.push(Line::from(Span::styled(
-                format!("        {detail}"),
-                Style::default().fg(Color::Gray),
-            )));
-        }
-        if let Some(ref ctx) = opt.context {
-            for cline in render_markdown(ctx, app.show_raw_mermaid) {
-                answer_lines.push(cline);
+        let has_details = opt.detail.is_some() || opt.context.is_some();
+        let expanded = app.is_option_expanded(&q.code, idx);
+        let detail_hint = if has_details {
+            if expanded {
+                "  ▾"
+            } else {
+                "  ▸ details (e)"
+            }
+        } else {
+            ""
+        };
+        answer_lines.push(Line::from(vec![
+            Span::styled(
+                format!("{cursor} {marker} {letter}. {}{excl_note}", opt.label),
+                style,
+            ),
+            Span::styled(detail_hint, Style::default().fg(Color::DarkGray)),
+        ]));
+        if expanded {
+            if let Some(ref detail) = opt.detail {
+                answer_lines.push(Line::from(Span::styled(
+                    format!("        {detail}"),
+                    Style::default().fg(Color::Gray),
+                )));
+            }
+            if let Some(ref ctx) = opt.context {
+                for cline in render_markdown(ctx, app.show_raw_mermaid) {
+                    answer_lines.push(cline);
+                }
             }
         }
     }
@@ -103,7 +119,7 @@ pub fn render_question_page(
             .add_modifier(Modifier::BOLD),
     )));
 
-    // Pre-build Discussion lines so we only allocate the Discussion container when non-empty.
+    // Build Discussion lines (panel is always rendered with its own input field).
     let rounds = board.rounds_of(code).unwrap_or_default();
     let mut disc_lines: Vec<Line<'static>> = Vec::new();
     let mut round_offsets: Vec<(usize, String)> = Vec::new();
@@ -130,7 +146,17 @@ pub fn render_question_page(
                     MessageFrom::Agent => "agent",
                     MessageFrom::Session => "session",
                 };
-                disc_lines.push(Line::from(format!("  {who}: {}", msg.text)));
+                let img_tag = if msg.images.is_empty() {
+                    String::new()
+                } else {
+                    let names: Vec<String> = msg
+                        .images
+                        .iter()
+                        .map(|i| format!("[img: {}]", i.filename()))
+                        .collect();
+                    format!(" {}", names.join(" "))
+                };
+                disc_lines.push(Line::from(format!("  {who}: {}{img_tag}", msg.text)));
                 if let Some(ref choices) = msg.choices {
                     let row_offset = disc_lines.len();
                     let mut rel_x: u16 = 4;
@@ -156,54 +182,44 @@ pub fn render_question_page(
             }
         }
     }
+    if disc_lines.is_empty() {
+        disc_lines.push(Line::from(Span::styled(
+            "No messages yet. Press i or drop an image below.",
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
 
-    // Determine panel areas (full-screen zoom vs wide side-by-side vs narrow stacked).
-    let (question_area, answers_area, disc_area, composer_area) = if app.zoomed {
+    // Panel layout: full-screen zoom vs wide (Discussion right) vs narrow (Discussion below Answers).
+    let (question_area, answers_area, disc_area) = if app.zoomed {
         match app.focus {
-            Focus::Question => (Some(area), None, None, None),
-            Focus::Answers => (None, Some(area), None, None),
-            Focus::Discussion if !disc_lines.is_empty() => (None, None, Some(area), None),
-            _ => (Some(area), None, None, None),
+            Focus::Question => (Some(area), None, None),
+            Focus::Answers => (None, Some(area), None),
+            Focus::Discussion => (None, None, Some(area)),
+            Focus::Sidebar => (Some(area), None, None),
         }
     } else {
         let answers_h = ((answer_lines.len() as u16) + 2).min(area.height.saturating_div(2).max(5));
-        let side_by_side = !disc_lines.is_empty() && area.width >= 85;
-        if side_by_side {
+        if area.width >= 85 {
             let cols = Layout::default()
                 .direction(Direction::Horizontal)
                 .constraints([Constraint::Percentage(62), Constraint::Percentage(38)])
                 .split(area);
             let left = Layout::default()
                 .direction(Direction::Vertical)
-                .constraints([
-                    Constraint::Min(5),
-                    Constraint::Length(answers_h),
-                    Constraint::Length(3),
-                ])
+                .constraints([Constraint::Min(5), Constraint::Length(answers_h)])
                 .split(cols[0]);
-            (Some(left[0]), Some(left[1]), Some(cols[1]), Some(left[2]))
-        } else if !disc_lines.is_empty() {
-            let disc_h = ((disc_lines.len() as u16) + 2).min(10);
+            (Some(left[0]), Some(left[1]), Some(cols[1]))
+        } else {
+            let disc_h = ((disc_lines.len() as u16) + 6).clamp(7, 12);
             let rows = Layout::default()
                 .direction(Direction::Vertical)
                 .constraints([
                     Constraint::Min(5),
                     Constraint::Length(answers_h),
                     Constraint::Length(disc_h),
-                    Constraint::Length(3),
                 ])
                 .split(area);
-            (Some(rows[0]), Some(rows[1]), Some(rows[2]), Some(rows[3]))
-        } else {
-            let rows = Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([
-                    Constraint::Min(5),
-                    Constraint::Length(answers_h),
-                    Constraint::Length(3),
-                ])
-                .split(area);
-            (Some(rows[0]), Some(rows[1]), None, Some(rows[2]))
+            (Some(rows[0]), Some(rows[1]), Some(rows[2]))
         }
     };
 
@@ -283,33 +299,38 @@ pub fn render_question_page(
         frame.render_widget(answers_block, a_area);
 
         for (offset, opt_idx) in option_line_offsets {
-            let y = ans_inner.y + offset as u16;
-            if y < ans_inner.y + ans_inner.height {
+            let rel = (offset as isize) - (app.answers_scroll as isize);
+            if rel >= 0 && (rel as u16) < ans_inner.height {
+                let y = ans_inner.y + rel as u16;
                 app.layout
                     .option_rows
                     .push((Rect::new(ans_inner.x, y, ans_inner.width, 1), opt_idx));
             }
         }
-        let btn_y = ans_inner.y + btn_line_offset as u16;
-        if btn_y < ans_inner.y + ans_inner.height {
+        let btn_rel = (btn_line_offset as isize) - (app.answers_scroll as isize);
+        if btn_rel >= 0 && (btn_rel as u16) < ans_inner.height {
+            let btn_y = ans_inner.y + btn_rel as u16;
             app.layout.answer_button = Some(Rect::new(ans_inner.x, btn_y, 8, 1));
             app.layout.undo_button = Some(Rect::new(ans_inner.x + 10, btn_y, 6, 1));
         }
 
-        frame.render_widget(
-            Paragraph::new(answer_lines).wrap(Wrap { trim: false }),
+        render_scrollable_lines(
+            frame,
             ans_inner,
+            &mut app.answers_scroll,
+            &mut app.answers_scroll_max,
+            answer_lines,
         );
     }
 
-    // 3. Discussion container (right side on wide screens, below Answers when collapsed/narrow)
+    // 3. Discussion container with embedded input field
     if let Some(d_area) = disc_area {
         let disc_title = if app.zoomed && app.focus == Focus::Discussion {
             " Discussion [zoomed - z/Esc] "
         } else {
             " Discussion "
         };
-        let disc_border = if app.focus == Focus::Discussion && !app.is_composing() {
+        let disc_border = if app.focus == Focus::Discussion {
             Color::Cyan
         } else {
             Color::DarkGray
@@ -317,24 +338,30 @@ pub fn render_question_page(
         let disc_block = Block::default()
             .title(disc_title)
             .borders(Borders::ALL)
-            .padding(Padding::new(2, 2, 1, 0))
+            .padding(Padding::new(1, 1, 1, 0))
             .border_style(Style::default().fg(disc_border));
         let d_inner = disc_block.inner(d_area);
         frame.render_widget(disc_block, d_area);
 
+        let input_h = app.composer_height();
+        let d_chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(2), Constraint::Length(input_h)])
+            .split(d_inner);
+
         for (offset, r_key) in round_offsets {
-            let y = d_inner.y + offset as u16;
-            if y < d_inner.y + d_inner.height {
+            let y = d_chunks[0].y + offset as u16;
+            if y < d_chunks[0].y + d_chunks[0].height {
                 app.layout
                     .round_headers
-                    .push((Rect::new(d_inner.x, y, d_inner.width, 1), r_key));
+                    .push((Rect::new(d_chunks[0].x, y, d_chunks[0].width, 1), r_key));
             }
         }
         for (row_offset, m_idx, choice, rel_x, pw) in choice_offsets {
-            let y = d_inner.y + row_offset as u16;
-            if y < d_inner.y + d_inner.height {
+            let y = d_chunks[0].y + row_offset as u16;
+            if y < d_chunks[0].y + d_chunks[0].height {
                 app.layout.choice_buttons.push((
-                    Rect::new(d_inner.x + rel_x, y, pw, 1),
+                    Rect::new(d_chunks[0].x + rel_x, y, pw, 1),
                     m_idx,
                     choice,
                 ));
@@ -343,21 +370,12 @@ pub fn render_question_page(
 
         render_scrollable_lines(
             frame,
-            d_inner,
+            d_chunks[0],
             &mut app.discussion_scroll,
             &mut app.discussion_scroll_max,
             disc_lines,
         );
-    }
-
-    // 4. Composer
-    if let Some(c_area) = composer_area {
-        let title = if app.is_composing() {
-            " Composer (Enter send • Shift+Enter newline • Esc back) "
-        } else {
-            " ↑↓ select • Space toggle • Enter submit • Tab panel • z zoom • i ask • u undo • m mermaid "
-        };
-        render_composer(frame, c_area, app, title);
+        render_composer(frame, d_chunks[1], app, "Message or drop image");
     }
 }
 
@@ -385,7 +403,6 @@ fn build_clickable_breadcrumbs(
         QuestionStatus::Dropped => " [dropped]",
     };
 
-    // Border title starts at `container.x + 1` on `container.y`.
     let mut x = container.x.saturating_add(1);
     let y = container.y;
     let mut spans = vec![Span::raw(" ")];

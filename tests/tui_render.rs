@@ -70,6 +70,7 @@ fn sample_records() -> Vec<BoardRecord> {
             choices: Some(vec!["Comma".into(), "Tab".into()]),
             multiple: Some(false),
             picked: None,
+            images: Vec::new(),
         },
     )
     .unwrap();

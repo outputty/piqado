@@ -5,7 +5,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent,
 use ratatui::layout::Rect;
 use tui_textarea::TextArea;
 
-use crate::board::{Question, QuestionStatus};
+use crate::board::{ImageAttachment, Question, QuestionStatus};
 use crate::store::BoardRecord;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,16 +59,19 @@ pub enum TuiAction {
     Steer {
         workspace_dir: PathBuf,
         text: String,
+        images: Vec<ImageAttachment>,
     },
     AskAgent {
         workspace_dir: PathBuf,
         code: String,
         text: String,
+        images: Vec<ImageAttachment>,
     },
     AskSection {
         workspace_dir: PathBuf,
         section: String,
         text: String,
+        images: Vec<ImageAttachment>,
     },
     PickChoice {
         workspace_dir: PathBuf,
@@ -119,11 +122,17 @@ pub struct App {
     pub show_raw_mermaid: bool,
     pub selected_options: HashMap<String, Vec<usize>>,
     pub drafts: HashMap<String, TextArea<'static>>,
+    pub pending_images: HashMap<String, Vec<ImageAttachment>>,
+    pub expanded_options: HashSet<(String, usize)>,
     pub folded_rounds: HashSet<String>,
     pub scroll_offset: u16,
     pub scroll_max: u16,
+    pub answers_scroll: u16,
+    pub answers_scroll_max: u16,
     pub discussion_scroll: u16,
     pub discussion_scroll_max: u16,
+    pub sidebar_scroll: u16,
+    pub sidebar_scroll_max: u16,
     pub status_message: Option<String>,
     pub layout: LayoutAreas,
 }
@@ -152,11 +161,17 @@ impl App {
             show_raw_mermaid: false,
             selected_options: HashMap::new(),
             drafts: HashMap::new(),
+            pending_images: HashMap::new(),
+            expanded_options: HashSet::new(),
             folded_rounds: HashSet::new(),
             scroll_offset: 0,
             scroll_max: 0,
+            answers_scroll: 0,
+            answers_scroll_max: 0,
             discussion_scroll: 0,
             discussion_scroll_max: 0,
+            sidebar_scroll: 0,
+            sidebar_scroll_max: 0,
             status_message: None,
             layout: LayoutAreas::default(),
         }
@@ -191,8 +206,32 @@ impl App {
         self.focused_option = 0;
         self.scroll_offset = 0;
         self.scroll_max = 0;
+        self.answers_scroll = 0;
+        self.answers_scroll_max = 0;
         self.discussion_scroll = 0;
         self.discussion_scroll_max = 0;
+    }
+
+    pub fn is_option_expanded(&self, code: &str, idx: usize) -> bool {
+        self.expanded_options.contains(&(code.to_string(), idx))
+    }
+
+    pub fn toggle_option_details(&mut self, code: &str, idx: usize) {
+        let key = (code.to_string(), idx);
+        if !self.expanded_options.remove(&key) {
+            self.expanded_options.insert(key);
+        }
+    }
+
+    /// Scrolls whichever panel currently has focus (works for Sidebar, Question, Answers, Discussion).
+    pub fn scroll_active_panel(&mut self, delta: isize) {
+        let (off, max) = match self.focus {
+            Focus::Sidebar => (&mut self.sidebar_scroll, self.sidebar_scroll_max),
+            Focus::Question => (&mut self.scroll_offset, self.scroll_max),
+            Focus::Answers => (&mut self.answers_scroll, self.answers_scroll_max),
+            Focus::Discussion => (&mut self.discussion_scroll, self.discussion_scroll_max),
+        };
+        *off = (*off as isize + delta).clamp(0, max as isize) as u16;
     }
 
     pub fn has_discussion(&self) -> bool {
@@ -216,10 +255,37 @@ impl App {
         if matches!(self.active_page, ActivePage::Question(_)) {
             panels.push(Focus::Answers);
         }
-        if self.has_discussion() {
-            panels.push(Focus::Discussion);
-        }
+        panels.push(Focus::Discussion);
         panels
+    }
+
+    pub fn current_images(&self) -> &[ImageAttachment] {
+        self.pending_images
+            .get(&self.page_key())
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    /// Parses a terminal drag-and-drop / bracketed paste payload.
+    /// Image file paths are attached as base64 `ImageAttachment`s; plain text is inserted into the input.
+    pub fn handle_paste(&mut self, text: String) {
+        let mut attached = 0usize;
+        for candidate in parse_dropped_paths(&text) {
+            if let Some(img) = ImageAttachment::from_path(&candidate) {
+                let key = self.page_key();
+                self.pending_images.entry(key).or_default().push(img);
+                attached += 1;
+            }
+        }
+        if attached > 0 {
+            self.focus = Focus::Discussion;
+            self.enter_compose(ComposeTarget::Ask);
+            self.status_message = Some(format!("Attached {attached} image(s)"));
+        } else {
+            self.focus = Focus::Discussion;
+            self.enter_compose(ComposeTarget::Ask);
+            self.current_textarea_mut().insert_str(&text);
+        }
     }
 
     pub fn rotate_focus(&mut self, delta: isize) {
@@ -317,6 +383,16 @@ impl App {
     pub fn current_textarea_mut(&mut self) -> &mut TextArea<'static> {
         let key = self.page_key();
         self.drafts.entry(key).or_default()
+    }
+
+    /// Dynamic height (including borders) for the multiline discussion/steering input box.
+    pub fn composer_height(&self) -> u16 {
+        let lines = self
+            .drafts
+            .get(&self.page_key())
+            .map(|ta| ta.lines().len() as u16)
+            .unwrap_or(1);
+        (lines + 2).clamp(3, 7)
     }
 
     pub fn visible_sidebar_items(&self) -> Vec<SidebarItem> {
@@ -423,28 +499,51 @@ impl App {
         if matches!(self.mode, InputMode::Compose(ComposeTarget::Answer)) {
             return self.build_answer_action();
         }
-        let text = self.current_draft().trim().to_string();
-        if text.is_empty() {
+        let mut text = self.current_draft().trim().to_string();
+        let key = self.page_key();
+        let mut images = self.pending_images.remove(&key).unwrap_or_default();
+
+        // Fallback for terminals without bracketed paste: if the entire input is an image path, attach it.
+        if images.is_empty() && !text.is_empty() {
+            let paths = parse_dropped_paths(&text);
+            if !paths.is_empty() && paths.iter().all(|p| p.exists()) {
+                let mut parsed = Vec::new();
+                for p in &paths {
+                    if let Some(img) = ImageAttachment::from_path(p) {
+                        parsed.push(img);
+                    }
+                }
+                if !parsed.is_empty() {
+                    images = parsed;
+                    text.clear();
+                }
+            }
+        }
+
+        if text.is_empty() && images.is_empty() {
             return None;
         }
         let record = self.current_board()?.clone();
         let ws = PathBuf::from(&record.workspace_dir);
-        self.drafts.remove(&self.page_key());
+        self.drafts.remove(&key);
 
         match &self.active_page {
             ActivePage::Summary => Some(TuiAction::Steer {
                 workspace_dir: ws,
                 text,
+                images,
             }),
             ActivePage::Section(sec) => Some(TuiAction::AskSection {
                 workspace_dir: ws,
                 section: sec.clone(),
                 text,
+                images,
             }),
             ActivePage::Question(code) => Some(TuiAction::AskAgent {
                 workspace_dir: ws,
                 code: code.clone(),
                 text,
+                images,
             }),
         }
     }
@@ -460,10 +559,23 @@ impl App {
                     self.mode = InputMode::Browse;
                     None
                 }
+                KeyCode::Char('x') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    let key = self.page_key();
+                    self.pending_images.remove(&key);
+                    None
+                }
                 KeyCode::Enter
-                    if !key.modifiers.contains(KeyModifiers::SHIFT)
-                        && !key.modifiers.contains(KeyModifiers::ALT) =>
+                    if key.modifiers.contains(KeyModifiers::SHIFT)
+                        || key.modifiers.contains(KeyModifiers::ALT) =>
                 {
+                    self.current_textarea_mut().insert_newline();
+                    None
+                }
+                KeyCode::Char('j') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.current_textarea_mut().insert_newline();
+                    None
+                }
+                KeyCode::Enter => {
                     let action = self.submit_composer();
                     self.mode = InputMode::Browse;
                     action
@@ -503,17 +615,14 @@ impl App {
                 }
             }
             KeyCode::Char('i') | KeyCode::Char('/') => {
+                self.focus = Focus::Discussion;
                 self.enter_compose(ComposeTarget::Ask);
             }
             KeyCode::Char('n') => {
                 self.enter_compose(ComposeTarget::Answer);
             }
             KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                if self.focus == Focus::Discussion {
-                    self.scroll_discussion_by(-8);
-                } else {
-                    self.scroll_by(-8);
-                }
+                self.scroll_active_panel(-8);
             }
             KeyCode::Char('u') => {
                 if let (Some(b), ActivePage::Question(code)) =
@@ -569,7 +678,9 @@ impl App {
                 Focus::Answers | Focus::Question => {
                     return self.answer_or_submit_focused();
                 }
-                Focus::Discussion => {}
+                Focus::Discussion => {
+                    self.enter_compose(ComposeTarget::Ask);
+                }
             },
             KeyCode::Char('A') => {
                 if let Some(b) = self.current_board() {
@@ -578,26 +689,21 @@ impl App {
                     });
                 }
             }
-            KeyCode::PageDown => {
-                if self.focus == Focus::Discussion {
-                    self.scroll_discussion_by(8);
-                } else {
-                    self.scroll_by(8);
+            KeyCode::Char('e') => {
+                if let ActivePage::Question(code) = self.active_page.clone() {
+                    self.toggle_option_details(&code, self.focused_option);
                 }
             }
-            KeyCode::PageUp => {
-                if self.focus == Focus::Discussion {
-                    self.scroll_discussion_by(-8);
-                } else {
-                    self.scroll_by(-8);
-                }
-            }
+            KeyCode::PageDown => self.scroll_active_panel(8),
+            KeyCode::PageUp => self.scroll_active_panel(-8),
             KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                if self.focus == Focus::Discussion {
-                    self.scroll_discussion_by(8);
-                } else {
-                    self.scroll_by(8);
-                }
+                self.scroll_active_panel(8);
+            }
+            KeyCode::Down if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                self.scroll_active_panel(2);
+            }
+            KeyCode::Up if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                self.scroll_active_panel(-2);
             }
             KeyCode::Down | KeyCode::Char('j') => match self.focus {
                 Focus::Sidebar => self.move_sidebar(1),
@@ -643,11 +749,11 @@ impl App {
     pub fn handle_mouse(&mut self, mouse: MouseEvent) -> Option<TuiAction> {
         match mouse.kind {
             MouseEventKind::ScrollDown => {
-                self.scroll_by(3);
+                self.scroll_active_panel(3);
                 return None;
             }
             MouseEventKind::ScrollUp => {
-                self.scroll_by(-3);
+                self.scroll_active_panel(-3);
                 return None;
             }
             MouseEventKind::Down(MouseButton::Left) => {}
@@ -820,4 +926,30 @@ impl App {
         };
         self.set_active_page(next_page);
     }
+}
+
+/// Parses shell-escaped, quoted, or `file://` path(s) dropped into a terminal.
+fn parse_dropped_paths(raw: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let unquoted = trimmed
+            .strip_prefix('\'')
+            .and_then(|s| s.strip_suffix('\''))
+            .or_else(|| trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')))
+            .unwrap_or(trimmed);
+        let cleaned = unquoted
+            .strip_prefix("file://")
+            .unwrap_or(unquoted)
+            .replace("\\ ", " ")
+            .replace("%20", " ");
+        let p = PathBuf::from(&cleaned);
+        if p.exists() {
+            out.push(p);
+        }
+    }
+    out
 }
