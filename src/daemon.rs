@@ -414,6 +414,7 @@ fn dispatch_rpc(
             }
             let p: P = serde_json::from_value(params)?;
             let mut record = state.store.load_or_create(&p.workspace_dir)?;
+            state.store.ensure_initial_checkpoint(&record)?;
             let mut board = record.to_board();
             let was_final = board.get(&p.code)?.status == QuestionStatus::Final;
             if was_final {
@@ -421,15 +422,13 @@ fn dispatch_rpc(
             } else {
                 board.finalize(&p.code, &p.answer, p.notes.as_deref(), p.by)?;
             }
-            let ready: Vec<Question> = board.ready_to_send(&p.code)?.into_iter().cloned().collect();
             let q = board.get(&p.code)?.clone();
             record.apply_board(&board);
             state.store.save(&record)?;
+            let verb = if was_final { "Updated" } else { "Answered" };
+            let summary = format!("{verb} {} -> {}", p.code, truncate_summary(&p.answer, 40));
+            state.store.append_checkpoint(&record, "answer", &summary)?;
             emit_board_updated(state, &record, "question_finalized");
-            if !ready.is_empty() {
-                let root = board.root_of(&p.code)?;
-                emit_question_final(state, &record, &root, &ready);
-            }
             Ok(serde_json::to_value(q)?)
         }
         "board.reopen" => {
@@ -464,15 +463,10 @@ fn dispatch_rpc(
             let mut record = state.store.load_or_create(&p.workspace_dir)?;
             let mut board = record.to_board();
             board.drop_question(&p.code, &p.why)?;
-            let ready: Vec<Question> = board.ready_to_send(&p.code)?.into_iter().cloned().collect();
             let q = board.get(&p.code)?.clone();
             record.apply_board(&board);
             state.store.save(&record)?;
             emit_board_updated(state, &record, "question_dropped");
-            if !ready.is_empty() {
-                let root = board.root_of(&p.code)?;
-                emit_question_final(state, &record, &root, &ready);
-            }
             Ok(serde_json::to_value(q)?)
         }
         "board.revise_question" => {
@@ -535,11 +529,15 @@ fn dispatch_rpc(
             }
             let p: P = serde_json::from_value(params)?;
             let mut record = state.store.load_or_create(&p.workspace_dir)?;
+            state.store.ensure_initial_checkpoint(&record)?;
             let mut board = record.to_board();
             board.withdraw(&p.code)?;
             let q = board.get(&p.code)?.clone();
             record.apply_board(&board);
             state.store.save(&record)?;
+            state
+                .store
+                .append_checkpoint(&record, "withdraw", &format!("Withdrew {}", p.code))?;
             emit_board_updated(state, &record, "question_withdrawn");
             Ok(serde_json::to_value(q)?)
         }
@@ -553,11 +551,20 @@ fn dispatch_rpc(
             }
             let p: P = serde_json::from_value(params)?;
             let mut record = state.store.load_or_create(&p.workspace_dir)?;
+            state.store.ensure_initial_checkpoint(&record)?;
             let mut board = record.to_board();
+            let preview = if p.text.is_empty() && !p.images.is_empty() {
+                format!("[{} image(s)]", p.images.len())
+            } else {
+                truncate_summary(&p.text, 40)
+            };
             board.add_steer_with_images(p.text, p.images);
             let summary = board.summary_snapshot();
             record.apply_board(&board);
             state.store.save(&record)?;
+            state
+                .store
+                .append_checkpoint(&record, "steer", &format!("Steered: {preview}"))?;
             emit_board_updated(state, &record, "summary_steered");
             Ok(serde_json::to_value(summary)?)
         }
@@ -573,7 +580,13 @@ fn dispatch_rpc(
             }
             let p: P = serde_json::from_value(params)?;
             let mut record = state.store.load_or_create(&p.workspace_dir)?;
+            state.store.ensure_initial_checkpoint(&record)?;
             let mut board = record.to_board();
+            let preview = if p.text.is_empty() && !p.images.is_empty() {
+                format!("[{} image(s)]", p.images.len())
+            } else {
+                truncate_summary(&p.text, 36)
+            };
             board.add_message(
                 &p.code,
                 ThreadMessage::new(p.from, p.text).with_images(p.images),
@@ -581,6 +594,11 @@ fn dispatch_rpc(
             let q = board.get(&p.code)?.clone();
             record.apply_board(&board);
             state.store.save(&record)?;
+            state.store.append_checkpoint(
+                &record,
+                "message",
+                &format!("Discussed {}: {preview}", p.code),
+            )?;
             emit_board_updated(state, &record, "message_added");
             Ok(serde_json::to_value(q)?)
         }
@@ -596,7 +614,13 @@ fn dispatch_rpc(
             }
             let p: P = serde_json::from_value(params)?;
             let mut record = state.store.load_or_create(&p.workspace_dir)?;
+            state.store.ensure_initial_checkpoint(&record)?;
             let mut board = record.to_board();
+            let preview = if p.text.is_empty() && !p.images.is_empty() {
+                format!("[{} image(s)]", p.images.len())
+            } else {
+                truncate_summary(&p.text, 32)
+            };
             board.add_section_message(
                 &p.section,
                 ThreadMessage::new(p.from, p.text).with_images(p.images),
@@ -604,6 +628,11 @@ fn dispatch_rpc(
             let sec = board.section_of(&p.section)?;
             record.apply_board(&board);
             state.store.save(&record)?;
+            state.store.append_checkpoint(
+                &record,
+                "section_message",
+                &format!("Discussed §{}: {preview}", p.section),
+            )?;
             emit_board_updated(state, &record, "section_message_added");
             Ok(serde_json::to_value(sec)?)
         }
@@ -617,11 +646,18 @@ fn dispatch_rpc(
             }
             let p: P = serde_json::from_value(params)?;
             let mut record = state.store.load_or_create(&p.workspace_dir)?;
+            state.store.ensure_initial_checkpoint(&record)?;
             let mut board = record.to_board();
+            let picks_label = p.picks.join(", ");
             board.pick_choice(&p.code, p.index, p.picks)?;
             let q = board.get(&p.code)?.clone();
             record.apply_board(&board);
             state.store.save(&record)?;
+            state.store.append_checkpoint(
+                &record,
+                "pick_choice",
+                &format!("Picked {picks_label} on {}", p.code),
+            )?;
             emit_board_updated(state, &record, "choice_picked");
             Ok(serde_json::to_value(q)?)
         }
@@ -661,7 +697,94 @@ fn dispatch_rpc(
             emit_board_updated(state, &record, "hide_answered_toggled");
             Ok(serde_json::to_value(record)?)
         }
+        "board.revert_checkpoint" => {
+            #[derive(Deserialize)]
+            struct P {
+                workspace_dir: PathBuf,
+                seq: i32,
+            }
+            let p: P = serde_json::from_value(params)?;
+            let record = state.store.revert_to_checkpoint(&p.workspace_dir, p.seq)?;
+            emit_board_updated(state, &record, "checkpoint_reverted");
+            Ok(serde_json::to_value(record)?)
+        }
+        "board.send_plan" => {
+            #[derive(Deserialize)]
+            struct P {
+                workspace_dir: PathBuf,
+            }
+            let p: P = serde_json::from_value(params)?;
+            let record = state.store.load_or_create(&p.workspace_dir)?;
+            state.store.ensure_initial_checkpoint(&record)?;
+            let board = record.to_board();
+            let answered_count = record
+                .questions
+                .iter()
+                .filter(|q| q.status == QuestionStatus::Final)
+                .count();
+            let open_count = record
+                .questions
+                .iter()
+                .filter(|q| q.status == QuestionStatus::Open)
+                .count();
+            let cp = state.store.append_checkpoint(
+                &record,
+                "send_plan",
+                &format!("Sent plan to session ({answered_count} answered, {open_count} open)"),
+            )?;
+
+            // Emit explicit plan_sent event for the active session
+            let _ = state.events.send(DaemonEvent {
+                kind: "plan_sent".to_string(),
+                workspace_key: Some(record.workspace_key.clone()),
+                board_id: Some(record.board_id.clone()),
+                data: serde_json::json!({
+                    "checkpoint_seq": cp.seq,
+                    "sent_at": cp.created_at,
+                    "answered_count": answered_count,
+                    "open_count": open_count,
+                    "questions": record.questions,
+                    "summary": record.summary,
+                }),
+            });
+
+            // Also emit question_final for every ready root tree so waiting sessions unblock
+            let mut emitted_roots = std::collections::HashSet::new();
+            for q in &record.questions {
+                if let Ok(root) = board.root_of(&q.code) {
+                    if emitted_roots.insert(root.clone()) {
+                        if let Ok(ready) = board.ready_to_send(&root) {
+                            if !ready.is_empty() {
+                                let ready_owned: Vec<Question> =
+                                    ready.into_iter().cloned().collect();
+                                emit_question_final(state, &record, &root, &ready_owned);
+                            }
+                        }
+                    }
+                }
+            }
+
+            emit_board_updated(state, &record, "plan_sent");
+            Ok(serde_json::json!({
+                "ok": true,
+                "checkpoint": cp,
+                "answered_count": answered_count,
+                "open_count": open_count,
+            }))
+        }
         other => Err(DaemonError::Rpc(format!("unknown method: {other}"))),
+    }
+}
+
+fn truncate_summary(s: &str, max_chars: usize) -> String {
+    let single_line = s.replace('\n', " ");
+    let trimmed = single_line.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_string()
+    } else {
+        let mut out: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
     }
 }
 

@@ -204,7 +204,9 @@ async fn keyboard_and_mouse_actions_update_daemon_and_preserve_drafts_on_sse() {
     assert_eq!(last_msg.images[0].mime_type, "image/png");
     assert!(!last_msg.images[0].data_base64.is_empty());
 
-    // Shift+Enter inserts newline in Summary steering input
+    // Close Discussion window, then open on Summary and test Shift+Enter multiline steer
+    kb_app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(!kb_app.discussion_open);
     kb_app.set_active_page(ActivePage::Summary);
     kb_app.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
     for ch in "line 1".chars() {
@@ -222,6 +224,74 @@ async fn keyboard_and_mouse_actions_update_daemon_and_preserve_drafts_on_sse() {
         steer_act,
         TuiAction::Steer { ref text, .. } if text == "line 1\nline 2"
     ));
+    execute_action(&client, steer_act).await.unwrap();
+    kb_app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+
+    // Action Log checkpoints: verify append-only timeline, revert to #1 (initial), and SendPlan (S)
+    let boards_cp: Vec<BoardRecord> = serde_json::from_value(
+        client
+            .rpc("board.list", serde_json::json!({}))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let cp_count_before = boards_cp[0].checkpoints.len();
+    assert!(
+        cp_count_before >= 3,
+        "expected initial + action checkpoints"
+    );
+    assert_eq!(boards_cp[0].checkpoints[0].kind, "initial");
+    assert!(boards_cp[0].has_unsent_changes());
+
+    kb_app.apply_boards(boards_cp);
+    kb_app.focus = piqado::tui::app::Focus::ActionLog;
+    kb_app.selected_checkpoint = 0; // checkpoint #1 (initial pre-edit state)
+    let revert_act = kb_app
+        .handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE))
+        .expect("r in ActionLog should emit RevertCheckpoint");
+    assert!(matches!(
+        revert_act,
+        TuiAction::RevertCheckpoint { seq: 1, .. }
+    ));
+    execute_action(&client, revert_act).await.unwrap();
+
+    let boards_reverted: Vec<BoardRecord> = serde_json::from_value(
+        client
+            .rpc("board.list", serde_json::json!({}))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    // Append-only: checkpoint count grew by 1 (`revert` entry appended, nothing deleted)
+    assert_eq!(boards_reverted[0].checkpoints.len(), cp_count_before + 1);
+    assert_eq!(
+        boards_reverted[0].checkpoints.last().unwrap().kind,
+        "revert"
+    );
+    // Board state restored to checkpoint #1 (Q1 open again, thread cleared)
+    assert_eq!(
+        boards_reverted[0].questions[0].status,
+        piqado::board::QuestionStatus::Open
+    );
+    assert!(boards_reverted[0].questions[0].thread.is_empty());
+
+    // Consciously send updated plan to active session via `S`
+    kb_app.apply_boards(boards_reverted);
+    let send_act = kb_app
+        .handle_key(KeyEvent::new(KeyCode::Char('S'), KeyModifiers::NONE))
+        .expect("S should emit SendPlan");
+    assert!(matches!(send_act, TuiAction::SendPlan { .. }));
+    execute_action(&client, send_act).await.unwrap();
+
+    let boards_sent: Vec<BoardRecord> = serde_json::from_value(
+        client
+            .rpc("board.list", serde_json::json!({}))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(boards_sent[0].checkpoints.last().unwrap().kind, "send_plan");
+    assert!(!boards_sent[0].has_unsent_changes());
 
     let _ = shutdown.send(());
     handle.abort();

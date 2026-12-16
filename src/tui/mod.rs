@@ -1,4 +1,6 @@
+pub mod action_log;
 pub mod app;
+pub mod discussion;
 pub mod markdown;
 pub mod mermaid;
 pub mod question;
@@ -6,10 +8,12 @@ pub mod section;
 pub mod sidebar;
 pub mod summary;
 
-use std::io;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use base64::Engine as _;
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
     EventStream, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
@@ -29,7 +33,9 @@ use tokio::sync::mpsc;
 use crate::board::AnswerBy;
 use crate::daemon::{ensure_daemon, DaemonClient};
 use crate::store::BoardRecord;
-use crate::tui::app::{ActivePage, App, Focus, TuiAction};
+use crate::tui::action_log::render_action_log;
+use crate::tui::app::{normalize_points, ActivePage, App, Focus, TuiAction};
+use crate::tui::discussion::render_discussion_window;
 use crate::tui::question::render_question_page;
 use crate::tui::section::render_section_page;
 use crate::tui::sidebar::render_sidebar;
@@ -58,19 +64,23 @@ pub fn render(frame: &mut Frame, app: &mut App) {
 
     render_workspace_header(frame, header_area, app);
 
+    app.layout.question_area = None;
+    app.layout.answers_area = None;
+    app.layout.action_log_area = None;
+    app.layout.discussion_window_area = None;
+    app.layout.composer_area = None;
+    app.layout.answer_composer_area = None;
+
     if app.zoomed && app.focus == Focus::Sidebar {
         app.layout.main_area = Rect::default();
-        app.layout.question_area = None;
-        app.layout.answers_area = None;
-        app.layout.discussion_area = None;
-        app.layout.composer_area = None;
         render_sidebar(frame, area, app);
         render_toolbar(frame, toolbar_area, app);
+        capture_and_highlight(frame, app);
         return;
     }
 
     let collapsed = app.zoomed || app.is_sidebar_collapsed(area.width);
-    let main_area = if collapsed {
+    let workspace_area = if collapsed {
         app.layout.sidebar_area = Rect::default();
         app.layout.sidebar_items.clear();
         area
@@ -83,29 +93,105 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         chunks[1]
     };
 
-    app.layout.main_area = main_area;
+    app.layout.main_area = workspace_area;
 
     let Some(record) = app.current_board().cloned() else {
         frame.render_widget(
             Paragraph::new("No active boards yet. Ask a question via MCP to start."),
-            main_area,
+            workspace_area,
         );
         render_toolbar(frame, toolbar_area, app);
+        capture_and_highlight(frame, app);
         return;
     };
     let board = record.to_board();
 
-    match app.active_page.clone() {
-        ActivePage::Summary => render_summary_page(frame, main_area, app, &board),
-        ActivePage::Section(sec) => render_section_page(frame, main_area, app, &board, &sec),
-        ActivePage::Question(code) => render_question_page(frame, main_area, app, &board, &code),
+    if app.zoomed && app.focus == Focus::ActionLog {
+        render_action_log(frame, workspace_area, app, &record);
+    } else if app.zoomed {
+        match app.active_page.clone() {
+            ActivePage::Summary => render_summary_page(frame, workspace_area, app, &board),
+            ActivePage::Section(sec) => {
+                render_section_page(frame, workspace_area, app, &board, &sec)
+            }
+            ActivePage::Question(code) => {
+                render_question_page(frame, workspace_area, app, &board, &code)
+            }
+        }
+    } else {
+        let (page_area, log_area) = if workspace_area.width >= 85 {
+            let cols = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Percentage(65), Constraint::Percentage(35)])
+                .split(workspace_area);
+            (cols[0], cols[1])
+        } else {
+            let log_h = ((record.checkpoints.len() as u16) + 4).clamp(6, 10);
+            let rows = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Min(8), Constraint::Length(log_h)])
+                .split(workspace_area);
+            (rows[0], rows[1])
+        };
+
+        match app.active_page.clone() {
+            ActivePage::Summary => render_summary_page(frame, page_area, app, &board),
+            ActivePage::Section(sec) => render_section_page(frame, page_area, app, &board, &sec),
+            ActivePage::Question(code) => {
+                render_question_page(frame, page_area, app, &board, &code)
+            }
+        }
+        render_action_log(frame, log_area, app, &record);
+    }
+
+    if app.discussion_open {
+        render_discussion_window(frame, full, app, &board);
     }
 
     render_toolbar(frame, toolbar_area, app);
+    capture_and_highlight(frame, app);
+}
+
+fn capture_and_highlight(frame: &mut Frame, app: &mut App) {
+    let buf = frame.buffer_mut();
+    let w = buf.area.width;
+    let h = buf.area.height;
+    let mut screen = Vec::with_capacity(h as usize);
+    for y in 0..h {
+        let mut row = Vec::with_capacity(w as usize);
+        for x in 0..w {
+            let ch = buf[(x, y)].symbol().chars().next().unwrap_or(' ');
+            row.push(ch);
+        }
+        screen.push(row);
+    }
+    app.last_screen = screen;
+
+    if let Some(sel) = app.selection {
+        let ((sx, sy), (ex, ey)) = normalize_points(sel.start, sel.end);
+        let b = sel.bounds;
+        let min_y = sy.max(b.y).min(h.saturating_sub(1));
+        let max_y = ey
+            .min(b.y + b.height.saturating_sub(1))
+            .min(h.saturating_sub(1));
+        for y in min_y..=max_y {
+            let c_start = if y == min_y { sx.max(b.x) } else { b.x };
+            let c_end = if y == max_y {
+                ex.min(b.x + b.width.saturating_sub(1))
+            } else {
+                b.x + b.width.saturating_sub(1)
+            };
+            for x in c_start..=c_end.min(w.saturating_sub(1)) {
+                buf[(x, y)].set_style(Style::default().add_modifier(Modifier::REVERSED));
+            }
+        }
+    }
 }
 
 fn render_workspace_header(frame: &mut Frame, area: Rect, app: &mut App) {
     app.layout.workspace_tabs.clear();
+    app.layout.send_plan_button = None;
+
     let mut spans = vec![Span::styled(
         " piqado ",
         Style::default()
@@ -155,33 +241,62 @@ fn render_workspace_header(frame: &mut Frame, area: Rect, app: &mut App) {
             "No active workspaces",
             Style::default().fg(Color::DarkGray),
         ));
-    } else {
-        spans.push(Span::styled(
-            " (w switch worktree)",
-            Style::default().fg(Color::DarkGray),
-        ));
+    } else if let Some(b) = app.current_board() {
+        let dirty = b.has_unsent_changes();
+        let btn_label = if dirty {
+            " ● Send Plan (S) "
+        } else {
+            " ✓ Plan Sent (S) "
+        };
+        let btn_w = btn_label.chars().count() as u16;
+        let btn_style = if dirty {
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Green)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::Black).bg(Color::DarkGray)
+        };
+        let used = x.saturating_sub(area.x);
+        if area.width > used + btn_w + 1 {
+            let pad = (area.width - used - btn_w) as usize;
+            spans.push(Span::raw(" ".repeat(pad)));
+            let btn_x = area.x + area.width - btn_w;
+            app.layout.send_plan_button = Some(Rect::new(btn_x, area.y, btn_w, 1));
+            spans.push(Span::styled(btn_label, btn_style));
+        }
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
 fn render_toolbar(frame: &mut Frame, area: Rect, app: &App) {
-    let (badge, tips) = if app.is_composing() {
+    let (badge, tips) = if app.discussion_open {
         (
-            " COMPOSING ",
-            " Enter send • Shift+Enter newline • Drop image to attach • Ctrl+x clear images • Esc back",
+            " DISCUSSION ",
+            " Enter send • Shift+Enter newline • Drop image • Ctrl+x clear images • Shift+↑↓ scroll • Esc close",
+        )
+    } else if app.is_composing() {
+        (
+            " ANSWER ",
+            " Enter submit • Shift+Enter newline • Ctrl+s send plan • Esc back",
         )
     } else if app.zoomed {
         (
             " ZOOMED ",
-            " z/Esc restore • Shift+↑↓ scroll • Tab panel • e details • i discuss • q quit",
+            " z/Esc restore • Shift+↑↓ scroll • y/drag copy • Tab panel • i discussion • S send plan • q quit",
+        )
+    } else if app.focus == Focus::ActionLog {
+        (
+            " ACTION LOG ",
+            " ↑↓ select checkpoint • Enter/r revert • Shift+↑↓ scroll • y/drag copy • Tab panel • i discussion • S send plan • q quit",
         )
     } else {
         (
             " NORMAL ",
-            " ↑↓ select • Shift+↑↓ scroll • e details • Space toggle • Enter submit • Tab panel • z zoom • w worktree • i discuss • q quit",
+            " ↑↓ select • Space toggle • n freeform • e details • Enter submit • S send plan • i discussion • y/drag copy • Tab panel • z zoom • q quit",
         )
     };
-    let badge_style = if app.is_composing() {
+    let badge_style = if app.discussion_open || app.is_composing() {
         Style::default()
             .fg(Color::Black)
             .bg(Color::Yellow)
@@ -249,12 +364,18 @@ pub(crate) fn render_scrollable_lines(
     }
 }
 
-/// Shared `tui-textarea` discussion input renderer (shows attached image pills in its title).
-pub(crate) fn render_composer(frame: &mut Frame, area: Rect, app: &mut App, base_title: &str) {
+/// Shared `tui-textarea` input renderer (auto-expands 1..=5 lines then scrolls; shows image pills).
+pub(crate) fn render_composer(
+    frame: &mut Frame,
+    area: Rect,
+    app: &mut App,
+    draft_key: &str,
+    base_title: &str,
+    active: bool,
+) {
     app.layout.composer_area = Some(area);
-    let active = app.is_composing();
     let img_pills: String = app
-        .current_images()
+        .images_for(draft_key)
         .iter()
         .map(|i| format!("[img: {}]", i.filename()))
         .collect::<Vec<_>>()
@@ -277,7 +398,7 @@ pub(crate) fn render_composer(frame: &mut Frame, area: Rect, app: &mut App, base
     } else {
         Style::default()
     };
-    let ta = app.current_textarea_mut();
+    let ta = app.textarea_mut_for(draft_key);
     ta.set_block(block);
     ta.set_cursor_style(cursor_style);
     frame.render_widget(&*ta, area);
@@ -417,8 +538,61 @@ pub async fn execute_action(
                 )
                 .await?;
         }
+        TuiAction::RevertCheckpoint { workspace_dir, seq } => {
+            client
+                .rpc(
+                    "board.revert_checkpoint",
+                    serde_json::json!({
+                        "workspace_dir": workspace_dir,
+                        "seq": seq,
+                    }),
+                )
+                .await?;
+        }
+        TuiAction::SendPlan { workspace_dir } => {
+            client
+                .rpc(
+                    "board.send_plan",
+                    serde_json::json!({
+                        "workspace_dir": workspace_dir,
+                    }),
+                )
+                .await?;
+        }
+        TuiAction::CopyText(text) => {
+            copy_to_clipboard(&text);
+        }
     }
     Ok(false)
+}
+
+/// Copies `text` to the terminal clipboard via OSC 52 and opportunistically mirrors to a system
+/// clipboard helper (`wl-copy`, `xclip`, or `pbcopy`) when available.
+fn copy_to_clipboard(text: &str) {
+    let encoded = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
+    let mut stdout = io::stdout();
+    let _ = write!(stdout, "\x1b]52;c;{encoded}\x07");
+    let _ = stdout.flush();
+
+    for (cmd, args) in [
+        ("wl-copy", &[][..]),
+        ("xclip", &["-selection", "clipboard"][..]),
+        ("pbcopy", &[][..]),
+    ] {
+        if let Ok(mut child) = Command::new(cmd)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            let _ = child.wait();
+            break;
+        }
+    }
 }
 
 async fn fetch_boards(client: &DaemonClient) -> Result<Vec<BoardRecord>, String> {

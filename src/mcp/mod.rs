@@ -54,7 +54,8 @@ impl BoardBackend {
         serde_json::from_value(val).map_err(|e| McpError::internal_error(e.to_string(), None))
     }
 
-    /// Waits until `code`'s question tree has no open questions and returns its ready answers.
+    /// Waits until the user consciously sends the updated plan (`plan_sent` event) and `code`'s
+    /// question tree has no open questions, then returns its ready answers.
     pub async fn wait_for_tree_ready(
         &self,
         workspace_dir: &Path,
@@ -64,18 +65,20 @@ impl BoardBackend {
             BoardBackend::InProcess(state) => {
                 let mut rx = state.subscribe();
                 loop {
-                    let record = self.get_record(workspace_dir).await?;
-                    let board = record.to_board();
-                    let ready: Vec<Question> = board
-                        .ready_to_send(code)
-                        .map_err(|e| McpError::internal_error(e.to_string(), None))?
-                        .into_iter()
-                        .cloned()
-                        .collect();
-                    if !ready.is_empty() {
-                        return Ok(ready);
-                    }
                     match rx.recv().await {
+                        Ok(ev) if ev.kind == "plan_sent" => {
+                            let record = self.get_record(workspace_dir).await?;
+                            let board = record.to_board();
+                            let ready: Vec<Question> = board
+                                .ready_to_send(code)
+                                .map_err(|e| McpError::internal_error(e.to_string(), None))?
+                                .into_iter()
+                                .cloned()
+                                .collect();
+                            if !ready.is_empty() {
+                                return Ok(ready);
+                            }
+                        }
                         Ok(_) => continue,
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => {
@@ -97,19 +100,22 @@ impl BoardBackend {
                     .map_err(|e| McpError::internal_error(e.to_string(), None))?;
                 let mut stream = resp.bytes_stream();
                 loop {
-                    let record = self.get_record(workspace_dir).await?;
-                    let board = record.to_board();
-                    let ready: Vec<Question> = board
-                        .ready_to_send(code)
-                        .map_err(|e| McpError::internal_error(e.to_string(), None))?
-                        .into_iter()
-                        .cloned()
-                        .collect();
-                    if !ready.is_empty() {
-                        return Ok(ready);
-                    }
                     match stream.next().await {
-                        Some(Ok(_)) => continue,
+                        Some(Ok(bytes)) => {
+                            if String::from_utf8_lossy(&bytes).contains("plan_sent") {
+                                let record = self.get_record(workspace_dir).await?;
+                                let board = record.to_board();
+                                let ready: Vec<Question> = board
+                                    .ready_to_send(code)
+                                    .map_err(|e| McpError::internal_error(e.to_string(), None))?
+                                    .into_iter()
+                                    .cloned()
+                                    .collect();
+                                if !ready.is_empty() {
+                                    return Ok(ready);
+                                }
+                            }
+                        }
                         Some(Err(e)) => {
                             return Err(McpError::internal_error(e.to_string(), None));
                         }
