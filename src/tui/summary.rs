@@ -34,43 +34,45 @@ pub fn render_summary_page(frame: &mut Frame, area: Rect, app: &mut App, board: 
                 MessageFrom::Agent => "agent",
                 MessageFrom::Session => "session",
             };
-            disc_lines.push(Line::from(format!("  {who}: {}", msg.text)));
+            let img_tag = if msg.images.is_empty() {
+                String::new()
+            } else {
+                let names: Vec<String> = msg
+                    .images
+                    .iter()
+                    .map(|i| format!("[img: {}]", i.filename()))
+                    .collect();
+                format!(" {}", names.join(" "))
+            };
+            disc_lines.push(Line::from(format!("  {who}: {}{img_tag}", msg.text)));
         }
     }
+    if disc_lines.is_empty() {
+        disc_lines.push(Line::from(Span::styled(
+            "No messages yet. Press i or drop an image to steer.",
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
 
-    let (main_area, disc_area, composer_area) = if app.zoomed {
-        if app.focus == Focus::Discussion && !disc_lines.is_empty() {
-            (None, Some(area), None)
+    let (main_area, disc_area) = if app.zoomed {
+        if app.focus == Focus::Discussion {
+            (None, Some(area))
         } else {
-            (Some(area), None, None)
+            (Some(area), None)
         }
-    } else if !disc_lines.is_empty() && area.width >= 85 {
+    } else if area.width >= 85 {
         let cols = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([Constraint::Percentage(62), Constraint::Percentage(38)])
             .split(area);
-        let left = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Min(5), Constraint::Length(3)])
-            .split(cols[0]);
-        (Some(left[0]), Some(cols[1]), Some(left[1]))
-    } else if !disc_lines.is_empty() {
-        let disc_h = ((disc_lines.len() as u16) + 2).min(10);
-        let rows = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Min(5),
-                Constraint::Length(disc_h),
-                Constraint::Length(3),
-            ])
-            .split(area);
-        (Some(rows[0]), Some(rows[1]), Some(rows[2]))
+        (Some(cols[0]), Some(cols[1]))
     } else {
+        let disc_h = ((disc_lines.len() as u16) + 6).clamp(7, 12);
         let rows = Layout::default()
             .direction(Direction::Vertical)
-            .constraints([Constraint::Min(5), Constraint::Length(3)])
+            .constraints([Constraint::Min(5), Constraint::Length(disc_h)])
             .split(area);
-        (Some(rows[0]), None, Some(rows[1]))
+        (Some(rows[0]), Some(rows[1]))
     };
 
     app.layout.question_area = main_area;
@@ -170,7 +172,7 @@ pub fn render_summary_page(frame: &mut Frame, area: Rect, app: &mut App, board: 
         } else {
             " Discussion "
         };
-        let disc_border = if app.focus == Focus::Discussion && !app.is_composing() {
+        let disc_border = if app.focus == Focus::Discussion {
             Color::Cyan
         } else {
             Color::DarkGray
@@ -178,25 +180,23 @@ pub fn render_summary_page(frame: &mut Frame, area: Rect, app: &mut App, board: 
         let disc_block = Block::default()
             .title(disc_title)
             .borders(Borders::ALL)
-            .padding(Padding::new(2, 2, 1, 0))
+            .padding(Padding::new(1, 1, 1, 0))
             .border_style(Style::default().fg(disc_border));
         let d_inner = disc_block.inner(d_area);
         frame.render_widget(disc_block, d_area);
+
+        let input_h = app.composer_height();
+        let d_chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(2), Constraint::Length(input_h)])
+            .split(d_inner);
         render_scrollable_lines(
             frame,
-            d_inner,
+            d_chunks[0],
             &mut app.discussion_scroll,
             &mut app.discussion_scroll_max,
             disc_lines,
         );
-    }
-
-    if let Some(c_area) = composer_area {
-        render_composer(
-            frame,
-            c_area,
-            app,
-            " Steer solution (i type • Enter send • Tab panel • z zoom) ",
-        );
+        render_composer(frame, d_chunks[1], app, "Steer or drop image");
     }
 }

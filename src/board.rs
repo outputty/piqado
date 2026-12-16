@@ -122,6 +122,46 @@ pub enum AnswerBy {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageAttachment {
+    pub path: String,
+    pub mime_type: String,
+    pub data_base64: String,
+}
+
+impl ImageAttachment {
+    /// Reads a local image file (up to 10 MiB) and base64-encodes it for multimodal models.
+    pub fn from_path(path: &std::path::Path) -> Option<Self> {
+        let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+        let mime_type = match ext.as_str() {
+            "png" => "image/png",
+            "jpg" | "jpeg" => "image/jpeg",
+            "webp" => "image/webp",
+            "gif" => "image/gif",
+            "bmp" => "image/bmp",
+            _ => return None,
+        };
+        let bytes = std::fs::read(path).ok()?;
+        if bytes.is_empty() || bytes.len() > 10 * 1024 * 1024 {
+            return None;
+        }
+        use base64::Engine as _;
+        let data_base64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+        Some(Self {
+            path: path.to_string_lossy().into_owned(),
+            mime_type: mime_type.to_string(),
+            data_base64,
+        })
+    }
+
+    pub fn filename(&self) -> &str {
+        std::path::Path::new(&self.path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&self.path)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadMessage {
     pub from: MessageFrom,
     pub text: String,
@@ -141,6 +181,8 @@ pub struct ThreadMessage {
     pub multiple: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub picked: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImageAttachment>,
 }
 
 impl ThreadMessage {
@@ -154,7 +196,13 @@ impl ThreadMessage {
             choices: None,
             multiple: None,
             picked: None,
+            images: Vec::new(),
         }
+    }
+
+    pub fn with_images(mut self, images: Vec<ImageAttachment>) -> Self {
+        self.images = images;
+        self
     }
 }
 
@@ -400,10 +448,15 @@ impl QuestionBoard {
             choices: None,
             multiple: None,
             picked: None,
+            images: Vec::new(),
         });
     }
 
     pub fn add_steer(&mut self, text: impl Into<String>) {
+        self.add_steer_with_images(text, Vec::new());
+    }
+
+    pub fn add_steer_with_images(&mut self, text: impl Into<String>, images: Vec<ImageAttachment>) {
         self.summary.thread.push(ThreadMessage {
             from: MessageFrom::User,
             text: text.into(),
@@ -413,6 +466,7 @@ impl QuestionBoard {
             choices: None,
             multiple: None,
             picked: None,
+            images,
         });
     }
 

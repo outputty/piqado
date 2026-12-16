@@ -28,8 +28,8 @@ use crate::agents::pi_rpc::{request_context_via_bridge, run_pi_rpc};
 use crate::agents::sampling::{peer_supports_sampling, request_sampling_reply};
 use crate::agents::{AgentError, SessionContext};
 use crate::board::{
-    AnswerBy, AskInput, BoardError, MessageFrom, Question, QuestionStatus, Revision, ThreadMessage,
-    TicketSummary,
+    AnswerBy, AskInput, BoardError, ImageAttachment, MessageFrom, Question, QuestionStatus,
+    Revision, ThreadMessage, TicketSummary,
 };
 use crate::mcp::PiqadoMcpServer;
 use crate::store::{
@@ -548,11 +548,13 @@ fn dispatch_rpc(
             struct P {
                 workspace_dir: PathBuf,
                 text: String,
+                #[serde(default)]
+                images: Vec<ImageAttachment>,
             }
             let p: P = serde_json::from_value(params)?;
             let mut record = state.store.load_or_create(&p.workspace_dir)?;
             let mut board = record.to_board();
-            board.add_steer(p.text);
+            board.add_steer_with_images(p.text, p.images);
             let summary = board.summary_snapshot();
             record.apply_board(&board);
             state.store.save(&record)?;
@@ -566,11 +568,16 @@ fn dispatch_rpc(
                 code: String,
                 from: MessageFrom,
                 text: String,
+                #[serde(default)]
+                images: Vec<ImageAttachment>,
             }
             let p: P = serde_json::from_value(params)?;
             let mut record = state.store.load_or_create(&p.workspace_dir)?;
             let mut board = record.to_board();
-            board.add_message(&p.code, ThreadMessage::new(p.from, p.text))?;
+            board.add_message(
+                &p.code,
+                ThreadMessage::new(p.from, p.text).with_images(p.images),
+            )?;
             let q = board.get(&p.code)?.clone();
             record.apply_board(&board);
             state.store.save(&record)?;
@@ -584,11 +591,16 @@ fn dispatch_rpc(
                 section: String,
                 from: MessageFrom,
                 text: String,
+                #[serde(default)]
+                images: Vec<ImageAttachment>,
             }
             let p: P = serde_json::from_value(params)?;
             let mut record = state.store.load_or_create(&p.workspace_dir)?;
             let mut board = record.to_board();
-            board.add_section_message(&p.section, ThreadMessage::new(p.from, p.text))?;
+            board.add_section_message(
+                &p.section,
+                ThreadMessage::new(p.from, p.text).with_images(p.images),
+            )?;
             let sec = board.section_of(&p.section)?;
             record.apply_board(&board);
             state.store.save(&record)?;

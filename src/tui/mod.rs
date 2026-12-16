@@ -7,15 +7,19 @@ pub mod sidebar;
 pub mod summary;
 
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crossterm::event::{DisableMouseCapture, EnableMouseCapture, Event, EventStream};
+use crossterm::event::{
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
+    EventStream, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
+};
 use crossterm::execute;
 use futures::StreamExt as _;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::Line;
+use ratatui::text::{Line, Span};
 use ratatui::widgets::{
     Block, Borders, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap,
 };
@@ -39,7 +43,20 @@ enum AppEvent {
 
 /// Renders the entire TUI frame onto `frame` (used both by the live terminal loop and `TestBackend`).
 pub fn render(frame: &mut Frame, app: &mut App) {
-    let area = frame.area();
+    let full = frame.area();
+    let root = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Min(5),
+            Constraint::Length(1),
+        ])
+        .split(full);
+    let header_area = root[0];
+    let area = root[1];
+    let toolbar_area = root[2];
+
+    render_workspace_header(frame, header_area, app);
 
     if app.zoomed && app.focus == Focus::Sidebar {
         app.layout.main_area = Rect::default();
@@ -48,13 +65,13 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         app.layout.discussion_area = None;
         app.layout.composer_area = None;
         render_sidebar(frame, area, app);
+        render_toolbar(frame, toolbar_area, app);
         return;
     }
 
     let collapsed = app.zoomed || app.is_sidebar_collapsed(area.width);
     let main_area = if collapsed {
         app.layout.sidebar_area = Rect::default();
-        app.layout.workspace_tabs.clear();
         app.layout.sidebar_items.clear();
         area
     } else {
@@ -73,6 +90,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
             Paragraph::new("No active boards yet. Ask a question via MCP to start."),
             main_area,
         );
+        render_toolbar(frame, toolbar_area, app);
         return;
     };
     let board = record.to_board();
@@ -82,6 +100,109 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         ActivePage::Section(sec) => render_section_page(frame, main_area, app, &board, &sec),
         ActivePage::Question(code) => render_question_page(frame, main_area, app, &board, &code),
     }
+
+    render_toolbar(frame, toolbar_area, app);
+}
+
+fn render_workspace_header(frame: &mut Frame, area: Rect, app: &mut App) {
+    app.layout.workspace_tabs.clear();
+    let mut spans = vec![Span::styled(
+        " piqado ",
+        Style::default()
+            .fg(Color::Black)
+            .bg(Color::White)
+            .add_modifier(Modifier::BOLD),
+    )];
+    spans.push(Span::styled(" │ ", Style::default().fg(Color::DarkGray)));
+
+    let mut x = area.x.saturating_add(11);
+    for (idx, b) in app.boards.iter().enumerate() {
+        let name = Path::new(&b.workspace_dir)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&b.workspace_key);
+        let open_cnt = b
+            .questions
+            .iter()
+            .filter(|q| q.status == crate::board::QuestionStatus::Open)
+            .count();
+        let label = if open_cnt > 0 {
+            format!(" {name} ({open_cnt}) ")
+        } else {
+            format!(" {name} ")
+        };
+        let w = label.chars().count() as u16;
+        if x + w <= area.x + area.width {
+            app.layout
+                .workspace_tabs
+                .push((Rect::new(x, area.y, w, 1), idx));
+        }
+        x = x.saturating_add(w + 1);
+
+        let style = if idx == app.active_workspace_idx {
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::Gray)
+        };
+        spans.push(Span::styled(label, style));
+        spans.push(Span::raw(" "));
+    }
+    if app.boards.is_empty() {
+        spans.push(Span::styled(
+            "No active workspaces",
+            Style::default().fg(Color::DarkGray),
+        ));
+    } else {
+        spans.push(Span::styled(
+            " (w switch worktree)",
+            Style::default().fg(Color::DarkGray),
+        ));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+fn render_toolbar(frame: &mut Frame, area: Rect, app: &App) {
+    let (badge, tips) = if app.is_composing() {
+        (
+            " COMPOSING ",
+            " Enter send • Shift+Enter newline • Drop image to attach • Ctrl+x clear images • Esc back",
+        )
+    } else if app.zoomed {
+        (
+            " ZOOMED ",
+            " z/Esc restore • Shift+↑↓ scroll • Tab panel • e details • i discuss • q quit",
+        )
+    } else {
+        (
+            " NORMAL ",
+            " ↑↓ select • Shift+↑↓ scroll • e details • Space toggle • Enter submit • Tab panel • z zoom • w worktree • i discuss • q quit",
+        )
+    };
+    let badge_style = if app.is_composing() {
+        Style::default()
+            .fg(Color::Black)
+            .bg(Color::Yellow)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default()
+            .fg(Color::Black)
+            .bg(Color::Cyan)
+            .add_modifier(Modifier::BOLD)
+    };
+    let mut spans = vec![
+        Span::styled(badge, badge_style),
+        Span::styled(tips, Style::default().fg(Color::Gray)),
+    ];
+    if let Some(ref msg) = app.status_message {
+        spans.push(Span::styled(
+            format!("  [{msg}]"),
+            Style::default().fg(Color::Yellow),
+        ));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
 /// Shared scrollable body renderer with clamped offset and automatic scrollbar.
@@ -128,10 +249,21 @@ pub(crate) fn render_scrollable_lines(
     }
 }
 
-/// Shared `tui-textarea` composer renderer used by Question, Section, and Summary pages.
-pub(crate) fn render_composer(frame: &mut Frame, area: Rect, app: &mut App, title: &'static str) {
+/// Shared `tui-textarea` discussion input renderer (shows attached image pills in its title).
+pub(crate) fn render_composer(frame: &mut Frame, area: Rect, app: &mut App, base_title: &str) {
     app.layout.composer_area = Some(area);
     let active = app.is_composing();
+    let img_pills: String = app
+        .current_images()
+        .iter()
+        .map(|i| format!("[img: {}]", i.filename()))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let title = if img_pills.is_empty() {
+        format!(" {base_title} ")
+    } else {
+        format!(" {base_title} {img_pills} ")
+    };
     let block = Block::default()
         .title(title)
         .borders(Borders::ALL)
@@ -194,6 +326,7 @@ pub async fn execute_action(
         TuiAction::Steer {
             workspace_dir,
             text,
+            images,
         } => {
             client
                 .rpc(
@@ -201,6 +334,7 @@ pub async fn execute_action(
                     serde_json::json!({
                         "workspace_dir": workspace_dir,
                         "text": text,
+                        "images": images,
                     }),
                 )
                 .await?;
@@ -209,6 +343,7 @@ pub async fn execute_action(
             workspace_dir,
             code,
             text,
+            images,
         } => {
             client
                 .rpc(
@@ -218,6 +353,7 @@ pub async fn execute_action(
                         "code": code,
                         "from": "user",
                         "text": text,
+                        "images": images,
                     }),
                 )
                 .await?;
@@ -226,6 +362,7 @@ pub async fn execute_action(
             workspace_dir,
             section,
             text,
+            images,
         } => {
             client
                 .rpc(
@@ -235,6 +372,7 @@ pub async fn execute_action(
                         "section": section,
                         "from": "user",
                         "text": text,
+                        "images": images,
                     }),
                 )
                 .await?;
@@ -334,7 +472,11 @@ pub async fn run_tui(
 
     // Panic-safe terminal setup via ratatui::init() / ratatui::restore().
     let mut terminal = ratatui::init();
-    execute!(io::stdout(), EnableMouseCapture)?;
+    execute!(io::stdout(), EnableMouseCapture, EnableBracketedPaste)?;
+    let _ = execute!(
+        io::stdout(),
+        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+    );
 
     let mut events = EventStream::new();
     let res: Result<(), Box<dyn std::error::Error + Send + Sync>> = loop {
@@ -345,6 +487,10 @@ pub async fn run_tui(
                 let action = match evt {
                     Event::Key(k) => app.handle_key(k),
                     Event::Mouse(m) => app.handle_mouse(m),
+                    Event::Paste(text) => {
+                        app.handle_paste(text);
+                        None
+                    }
                     _ => None,
                 };
                 if let Some(act) = action {
@@ -376,7 +522,12 @@ pub async fn run_tui(
         }
     };
 
-    let _ = execute!(io::stdout(), DisableMouseCapture);
+    let _ = execute!(
+        io::stdout(),
+        PopKeyboardEnhancementFlags,
+        DisableMouseCapture,
+        DisableBracketedPaste
+    );
     ratatui::restore();
     res
 }
