@@ -1,0 +1,154 @@
+use std::path::Path;
+
+use piqado::board::{
+    AnswerBy, AskInput, MessageFrom, QuestionBoard, QuestionOption, ThreadMessage, TicketSummary,
+};
+use piqado::store::BoardRecord;
+use piqado::tui::app::{ActivePage, App};
+use piqado::tui::render;
+use ratatui::backend::TestBackend;
+use ratatui::Terminal;
+
+fn buffer_text(terminal: &Terminal<TestBackend>) -> String {
+    let buf = terminal.backend().buffer();
+    let mut out = String::new();
+    for y in 0..buf.area.height {
+        for x in 0..buf.area.width {
+            out.push_str(buf[(x, y)].symbol());
+        }
+        out.push('\n');
+    }
+    out
+}
+
+fn sample_records() -> Vec<BoardRecord> {
+    let mut b1 = QuestionBoard::new();
+    b1.ask(AskInput {
+        section: Some("Export".into()),
+        preamble: Some("Exporting workspace data.".into()),
+        question: "Which formats?".into(),
+        description: Some("Pick output formats.\n```rust\nlet x = 42;\n```".into()),
+        example: Some("const out = format(\"csv\");".into()),
+        options: vec![
+            QuestionOption {
+                label: "CSV".into(),
+                detail: Some("Plain text".into()),
+                context: None,
+            },
+            QuestionOption {
+                label: "Parquet".into(),
+                detail: Some("Columnar".into()),
+                context: None,
+            },
+            QuestionOption {
+                label: "JSON".into(),
+                detail: None,
+                context: None,
+            },
+        ],
+        multiple: true,
+        exclusive: vec![vec!["A".into(), "B".into()]],
+        ..Default::default()
+    })
+    .unwrap();
+    b1.ask(AskInput {
+        parent: Some("Q1".into()),
+        question: "Include headers?".into(),
+        ..Default::default()
+    })
+    .unwrap();
+    b1.finalize("Q1a", "yes", None, AnswerBy::User).unwrap();
+    b1.add_message(
+        "Q1",
+        ThreadMessage {
+            from: MessageFrom::Agent,
+            text: "Pick a delimiter?".into(),
+            at: None,
+            summary: Some("clarified delimiter".into()),
+            summary_shape: None,
+            choices: Some(vec!["Comma".into(), "Tab".into()]),
+            multiple: Some(false),
+            picked: None,
+        },
+    )
+    .unwrap();
+    b1.write_summary(
+        vec![TicketSummary {
+            title: "Export engine".into(),
+            url: Some("https://github.com/org/repo/issues/10".into()),
+            problem: "No export".into(),
+            solution: "Add CSV/JSON export".into(),
+            end_state: Some("Users can export".into()),
+            architecture: Some("```mermaid\nflowchart LR\n  A[CLI] --> B[Exporter]\n```".into()),
+            before: Some("fn old() {}".into()),
+            after: Some("fn new() {}".into()),
+            language: Some("rust".into()),
+        }],
+        Some("Export".into()),
+    );
+    b1.add_steer("Keep CSV fast");
+
+    let mut r1 = BoardRecord::fresh(Path::new("/tmp/alpha"), "alpha-1".into()).unwrap();
+    r1.apply_board(&b1);
+
+    let r2 = BoardRecord::fresh(Path::new("/tmp/beta"), "beta-2".into()).unwrap();
+    vec![r1, r2]
+}
+
+#[test]
+fn renders_sidebar_question_section_summary_and_narrow_autocollapse() {
+    let mut app = App::new(sample_records());
+    app.active_page = ActivePage::Question("Q1".into());
+    // Select option A so B shows (excluded by A)
+    let q1 = app.current_board().unwrap().to_board().get("Q1").unwrap().clone();
+    app.toggle_option(&q1, 0);
+
+    // Wide render (120x35): sidebar visible with workspaces, ★ Summary, § Export, Q1, Q1a, Hide answered
+    let mut term = Terminal::new(TestBackend::new(120, 35)).unwrap();
+    term.draw(|f| render(f, &mut app)).unwrap();
+    let txt = buffer_text(&term);
+    assert!(txt.contains("alpha"));
+    assert!(txt.contains("beta"));
+    assert!(txt.contains("★ Summary"));
+    assert!(txt.contains("§ Export"));
+    assert!(txt.contains("Q1"));
+    assert!(txt.contains("Q1a"));
+    assert!(txt.contains("Hide answered"));
+    assert!(txt.contains("Export > Q1"));
+    assert!(txt.contains("(excluded by A)"));
+    assert!(txt.contains("[Answer]"));
+    assert!(txt.contains("[Undo]"));
+    assert!(txt.contains("[Comma]"));
+    assert!(txt.contains("[Tab]"));
+
+    // Hide answered hides Q1a (which is final)
+    app.hide_answered = true;
+    term.draw(|f| render(f, &mut app)).unwrap();
+    let txt_hidden = buffer_text(&term);
+    assert!(!txt_hidden.contains("Q1a"));
+
+    // Narrow render (< 80 cols) auto-collapses sidebar
+    let mut narrow = Terminal::new(TestBackend::new(60, 25)).unwrap();
+    narrow.draw(|f| render(f, &mut app)).unwrap();
+    let txt_narrow = buffer_text(&narrow);
+    assert!(!txt_narrow.contains("Hide answered"));
+    assert!(txt_narrow.contains("Export > Q1"));
+
+    // Section page
+    app.active_page = ActivePage::Section("Export".into());
+    term.draw(|f| render(f, &mut app)).unwrap();
+    let txt_sec = buffer_text(&term);
+    assert!(txt_sec.contains("§ Export"));
+    assert!(txt_sec.contains("Exporting workspace data."));
+
+    // Summary page
+    app.active_page = ActivePage::Summary;
+    term.draw(|f| render(f, &mut app)).unwrap();
+    let txt_sum = buffer_text(&term);
+    assert!(txt_sum.contains("★ Summary"));
+    assert!(txt_sum.contains("Export engine"));
+    assert!(txt_sum.contains("Before:"));
+    assert!(txt_sum.contains("After:"));
+    assert!(txt_sum.contains("Keep CSV fast"));
+    assert!(txt_sum.contains("jump: #1"));
+}

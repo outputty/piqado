@@ -1,0 +1,120 @@
+use std::fs;
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use piqado::daemon::{spawn_daemon_task, DaemonClient};
+use piqado::store::BoardRecord;
+use piqado::tui::app::{ActivePage, App, TuiAction};
+use piqado::tui::{execute_action, render};
+use ratatui::backend::TestBackend;
+use ratatui::Terminal;
+use tempfile::TempDir;
+
+#[tokio::test]
+async fn keyboard_and_mouse_actions_update_daemon_and_preserve_drafts_on_sse() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("data");
+    let workspace = tmp.path().join("ws");
+    fs::create_dir_all(&workspace).unwrap();
+
+    let (addr, token, shutdown, handle) = spawn_daemon_task(data_dir.clone(), 0).await.unwrap();
+    let client = DaemonClient::new(addr.to_string(), addr.port(), token, data_dir);
+
+    client
+        .rpc(
+            "board.ask",
+            serde_json::json!({
+                "workspace_dir": workspace,
+                "input": {
+                    "question": "Pick DB?",
+                    "options": [{ "label": "SQLite" }, { "label": "Postgres" }]
+                }
+            }),
+        )
+        .await
+        .unwrap();
+
+    let boards: Vec<BoardRecord> = serde_json::from_value(
+        client.rpc("board.list", serde_json::json!({})).await.unwrap(),
+    )
+    .unwrap();
+
+    let mut app = App::new(boards);
+    app.active_page = ActivePage::Question("Q1".into());
+
+    // Type a draft on Summary page, then switch back to Q1 and verify draft is preserved across SSE
+    app.active_page = ActivePage::Summary;
+    app.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
+    for ch in "steer draft".chars() {
+        app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert_eq!(app.current_draft(), "steer draft");
+
+    app.active_page = ActivePage::Question("Q1".into());
+    let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    term.draw(|f| render(f, &mut app)).unwrap();
+
+    // Mouse click on option 0 (SQLite)
+    let opt0_rect = app.layout.option_rows[0].0;
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: opt0_rect.x + 2,
+        row: opt0_rect.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.selected_for("Q1"), &[0]);
+
+    // Mouse click on [Answer] button -> sends Answer action to daemon
+    let ans_rect = app.layout.answer_button.unwrap();
+    let act = app
+        .handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: ans_rect.x + 1,
+            row: ans_rect.y,
+            modifiers: KeyModifiers::NONE,
+        })
+        .expect("should emit Answer action");
+    assert!(matches!(act, TuiAction::Answer { .. }));
+    execute_action(&client, act).await.unwrap();
+
+    // Refresh boards (simulating SSE update) and verify Summary draft is still preserved
+    let boards_after: Vec<BoardRecord> = serde_json::from_value(
+        client.rpc("board.list", serde_json::json!({})).await.unwrap(),
+    )
+    .unwrap();
+    app.apply_boards(boards_after);
+    assert_eq!(
+        app.current_board().unwrap().questions[0].answer.as_deref(),
+        Some("A. SQLite")
+    );
+    app.active_page = ActivePage::Summary;
+    assert_eq!(app.current_draft(), "steer draft");
+
+    // Keyboard `u` on Q1 sends Withdraw action
+    app.active_page = ActivePage::Question("Q1".into());
+    let undo_act = app
+        .handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE))
+        .expect("u should emit Withdraw");
+    execute_action(&client, undo_act).await.unwrap();
+
+    let boards_undone: Vec<BoardRecord> = serde_json::from_value(
+        client.rpc("board.list", serde_json::json!({})).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(boards_undone[0].questions[0].answer, None);
+
+    // Keyboard `A` sends ArchiveBoard action
+    let arch_act = app
+        .handle_key(KeyEvent::new(KeyCode::Char('A'), KeyModifiers::SHIFT))
+        .expect("A should emit ArchiveBoard");
+    execute_action(&client, arch_act).await.unwrap();
+
+    let boards_arch: Vec<BoardRecord> = serde_json::from_value(
+        client.rpc("board.list", serde_json::json!({})).await.unwrap(),
+    )
+    .unwrap();
+    assert!(boards_arch[0].questions.is_empty());
+
+    let _ = shutdown.send(());
+    handle.abort();
+}
