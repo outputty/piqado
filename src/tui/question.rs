@@ -1,12 +1,13 @@
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
+use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
 use crate::board::{MessageFrom, Question, QuestionBoard, QuestionStatus};
 use crate::tui::app::App;
 use crate::tui::markdown::{highlight_code, render_markdown};
+use crate::tui::{render_composer, render_scrollable_body};
 
 pub fn render_question_page(
     frame: &mut Frame,
@@ -221,32 +222,15 @@ pub fn render_question_page(
         }
     }
 
-    frame.render_widget(
-        Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .scroll((app.scroll_offset, 0)),
-        chunks[1],
-    );
+    render_scrollable_body(frame, chunks[1], app, lines);
 
     // 3. Composer
-    app.layout.composer_area = Some(chunks[2]);
-    let title = if app.composer_focused {
-        " Composer (typing - Enter send, Esc blur) "
+    let title = if app.is_composing() {
+        " Composer (typing - Enter send, Shift+Enter newline, Esc blur) "
     } else {
-        " Composer (press i to type, a/Enter answer, u undo, m mermaid) "
+        " Composer (i ask, n answer-notes, a/Enter answer, u undo, m mermaid) "
     };
-    let composer_block = Block::default()
-        .title(title)
-        .borders(Borders::ALL)
-        .border_style(if app.composer_focused {
-            Style::default().fg(Color::Yellow)
-        } else {
-            Style::default().fg(Color::DarkGray)
-        });
-    frame.render_widget(
-        Paragraph::new(app.current_draft()).block(composer_block),
-        chunks[2],
-    );
+    render_composer(frame, chunks[2], app, title);
 }
 
 fn build_breadcrumbs(board: &QuestionBoard, q: &Question) -> String {

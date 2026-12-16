@@ -8,17 +8,18 @@ pub mod summary;
 
 use std::io;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use crossterm::event::{DisableMouseCapture, EnableMouseCapture, Event, EventStream};
 use crossterm::execute;
-use crossterm::terminal::{
-    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
-};
 use futures::StreamExt as _;
-use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::widgets::Paragraph;
-use ratatui::{Frame, Terminal};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::Line;
+use ratatui::widgets::{
+    Block, Borders, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap,
+};
+use ratatui::Frame;
 use tokio::sync::mpsc;
 
 use crate::board::AnswerBy;
@@ -29,6 +30,12 @@ use crate::tui::question::render_question_page;
 use crate::tui::section::render_section_page;
 use crate::tui::sidebar::render_sidebar;
 use crate::tui::summary::render_summary_page;
+
+/// Asynchronous events delivered into the TUI loop without blocking redraws.
+enum AppEvent {
+    BoardsUpdated(Vec<BoardRecord>),
+    ActionError(String),
+}
 
 /// Renders the entire TUI frame onto `frame` (used both by the live terminal loop and `TestBackend`).
 pub fn render(frame: &mut Frame, app: &mut App) {
@@ -65,6 +72,58 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         ActivePage::Section(sec) => render_section_page(frame, main_area, app, &board, &sec),
         ActivePage::Question(code) => render_question_page(frame, main_area, app, &board, &code),
     }
+}
+
+/// Shared scrollable body renderer with clamped offset and automatic scrollbar.
+pub(crate) fn render_scrollable_body(
+    frame: &mut Frame,
+    area: Rect,
+    app: &mut App,
+    lines: Vec<Line<'static>>,
+) {
+    let total_lines = lines.len() as u16;
+    app.scroll_max = total_lines.saturating_sub(area.height);
+    app.scroll_offset = app.scroll_offset.min(app.scroll_max);
+
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .scroll((app.scroll_offset, 0)),
+        area,
+    );
+
+    if app.scroll_max > 0 {
+        let mut sb_state =
+            ScrollbarState::new(app.scroll_max as usize).position(app.scroll_offset as usize);
+        frame.render_stateful_widget(
+            Scrollbar::new(ScrollbarOrientation::VerticalRight),
+            area,
+            &mut sb_state,
+        );
+    }
+}
+
+/// Shared `tui-textarea` composer renderer used by Question, Section, and Summary pages.
+pub(crate) fn render_composer(frame: &mut Frame, area: Rect, app: &mut App, title: &'static str) {
+    app.layout.composer_area = Some(area);
+    let active = app.is_composing();
+    let block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_style(if active {
+            Style::default().fg(Color::Yellow)
+        } else {
+            Style::default().fg(Color::DarkGray)
+        });
+    let cursor_style = if active {
+        Style::default().add_modifier(Modifier::REVERSED)
+    } else {
+        Style::default()
+    };
+    let ta = app.current_textarea_mut();
+    ta.set_block(block);
+    ta.set_cursor_style(cursor_style);
+    frame.render_widget(&*ta, area);
 }
 
 /// Executes a `TuiAction` against the daemon over RPC.
@@ -199,39 +258,58 @@ pub async fn execute_action(
     Ok(false)
 }
 
+async fn fetch_boards(client: &DaemonClient) -> Result<Vec<BoardRecord>, String> {
+    let val = client
+        .rpc("board.list", serde_json::json!({}))
+        .await
+        .map_err(|e| e.to_string())?;
+    serde_json::from_value(val).map_err(|e| e.to_string())
+}
+
 pub async fn run_tui(
     data_dir: Option<PathBuf>,
     port: Option<u16>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let client = ensure_daemon(data_dir, port, None).await?;
-    let initial_val = client.rpc("board.list", serde_json::json!({})).await?;
-    let boards: Vec<BoardRecord> = serde_json::from_value(initial_val)?;
+    let boards = fetch_boards(&client).await.unwrap_or_default();
     let mut app = App::new(boards);
 
-    let (sse_tx, mut sse_rx) = mpsc::channel::<()>(16);
+    let (tx, mut rx) = mpsc::channel::<AppEvent>(32);
+
+    // Background SSE listener with reconnect backoff so disconnects self-heal.
     let sse_client = client.clone();
+    let sse_tx = tx.clone();
     tokio::spawn(async move {
-        if let Ok(resp) = sse_client
-            .http_client()
-            .get(format!("{}/events", sse_client.base_url()))
-            .bearer_auth(&sse_client.token)
-            .send()
-            .await
-        {
-            let mut stream = resp.bytes_stream();
-            while let Some(Ok(_)) = stream.next().await {
-                if sse_tx.send(()).await.is_err() {
-                    break;
+        let mut backoff = Duration::from_millis(250);
+        loop {
+            if let Ok(resp) = sse_client
+                .http_client()
+                .get(format!("{}/events", sse_client.base_url()))
+                .bearer_auth(&sse_client.token)
+                .send()
+                .await
+            {
+                backoff = Duration::from_millis(250);
+                let mut stream = resp.bytes_stream();
+                while let Some(Ok(_)) = stream.next().await {
+                    if let Ok(boards) = fetch_boards(&sse_client).await {
+                        if sse_tx.send(AppEvent::BoardsUpdated(boards)).await.is_err() {
+                            return;
+                        }
+                    }
                 }
             }
+            if sse_tx.is_closed() {
+                return;
+            }
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(Duration::from_secs(2));
         }
     });
 
-    enable_raw_mode()?;
-    let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
-    let backend = CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::new(backend)?;
+    // Panic-safe terminal setup via ratatui::init() / ratatui::restore().
+    let mut terminal = ratatui::init();
+    execute!(io::stdout(), EnableMouseCapture)?;
 
     let mut events = EventStream::new();
     let res: Result<(), Box<dyn std::error::Error + Send + Sync>> = loop {
@@ -245,38 +323,35 @@ pub async fn run_tui(
                     _ => None,
                 };
                 if let Some(act) = action {
-                    match execute_action(&client, act).await {
-                        Ok(true) => break Ok(()),
-                        Ok(false) => {
-                            if let Ok(val) = client.rpc("board.list", serde_json::json!({})).await {
-                                if let Ok(boards) = serde_json::from_value::<Vec<BoardRecord>>(val) {
-                                    app.apply_boards(boards);
+                    if matches!(act, TuiAction::Quit) {
+                        break Ok(());
+                    }
+                    let act_client = client.clone();
+                    let act_tx = tx.clone();
+                    tokio::spawn(async move {
+                        match execute_action(&act_client, act).await {
+                            Ok(_) => {
+                                if let Ok(boards) = fetch_boards(&act_client).await {
+                                    let _ = act_tx.send(AppEvent::BoardsUpdated(boards)).await;
                                 }
                             }
+                            Err(e) => {
+                                let _ = act_tx.send(AppEvent::ActionError(e.to_string())).await;
+                            }
                         }
-                        Err(e) => {
-                            app.status_message = Some(e.to_string());
-                        }
-                    }
+                    });
                 }
             }
-            Some(()) = sse_rx.recv() => {
-                if let Ok(val) = client.rpc("board.list", serde_json::json!({})).await {
-                    if let Ok(boards) = serde_json::from_value::<Vec<BoardRecord>>(val) {
-                        app.apply_boards(boards);
-                    }
+            Some(app_evt) = rx.recv() => {
+                match app_evt {
+                    AppEvent::BoardsUpdated(boards) => app.apply_boards(boards),
+                    AppEvent::ActionError(msg) => app.status_message = Some(msg),
                 }
             }
         }
     };
 
-    disable_raw_mode()?;
-    execute!(
-        terminal.backend_mut(),
-        LeaveAlternateScreen,
-        DisableMouseCapture
-    )?;
-    terminal.show_cursor()?;
-
+    let _ = execute!(io::stdout(), DisableMouseCapture);
+    ratatui::restore();
     res
 }

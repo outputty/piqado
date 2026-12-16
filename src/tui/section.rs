@@ -1,12 +1,13 @@
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
+use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
 use crate::board::{MessageFrom, QuestionBoard, QuestionStatus};
 use crate::tui::app::App;
 use crate::tui::markdown::render_markdown;
+use crate::tui::{render_composer, render_scrollable_body};
 
 pub fn render_section_page(
     frame: &mut Frame,
@@ -100,24 +101,11 @@ pub fn render_section_page(
         }
     }
 
-    frame.render_widget(
-        Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .scroll((app.scroll_offset, 0)),
-        chunks[1],
-    );
-
-    app.layout.composer_area = Some(chunks[2]);
-    let composer_block = Block::default()
-        .title(" Section discussion (press i to type, Enter to send) ")
-        .borders(Borders::ALL)
-        .border_style(if app.composer_focused {
-            Style::default().fg(Color::Yellow)
-        } else {
-            Style::default().fg(Color::DarkGray)
-        });
-    frame.render_widget(
-        Paragraph::new(app.current_draft()).block(composer_block),
+    render_scrollable_body(frame, chunks[1], app, lines);
+    render_composer(
+        frame,
         chunks[2],
+        app,
+        " Section discussion (press i to type, Enter to send) ",
     );
 }
