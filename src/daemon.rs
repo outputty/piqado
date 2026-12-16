@@ -125,16 +125,21 @@ impl DaemonState {
         method: &str,
         params: serde_json::Value,
     ) -> Result<serde_json::Value, DaemonError> {
-        if method == "bridge.context_response" {
+        if method == "bridge.context_response" || method == "context.respond" {
             #[derive(Deserialize)]
             struct P {
+                #[serde(alias = "requestId")]
                 request_id: String,
-                session_context: SessionContext,
+                #[serde(default)]
+                session_context: Option<SessionContext>,
+                #[serde(flatten)]
+                flat_context: SessionContext,
             }
             let p: P = serde_json::from_value(params)?;
+            let ctx = p.session_context.unwrap_or(p.flat_context);
             let mut map = self.pending_context.lock().await;
             if let Some(tx) = map.remove(&p.request_id) {
-                let _ = tx.send(p.session_context);
+                let _ = tx.send(ctx);
                 return Ok(serde_json::json!({ "ok": true }));
             }
             return Err(DaemonError::Rpc(format!(
@@ -207,6 +212,137 @@ impl DaemonState {
         let ctx = request_context_via_bridge(self, workspace_dir, context_timeout).await?;
         run_pi_rpc(self, workspace_dir, prompt, &ctx, pi_bin).await
     }
+
+    /// Spawns a read-only Discussion child agent seeded with live session context and current
+    /// board state, appending its reply directly to the Discussion thread without interrupting
+    /// the linked Pi session.
+    pub fn spawn_discussion_agent(&self, workspace_dir: PathBuf, user_message: String) {
+        let state = self.clone();
+        tokio::spawn(async move {
+            let pi_bin = std::env::var_os("PIQADO_PI_BIN").map(PathBuf::from);
+            let reply_result: Result<String, AgentError> = if let Some(peer) =
+                state.sampling_peer(&workspace_dir).await
+            {
+                if peer_supports_sampling(&peer) {
+                    let prompt = {
+                        let _guard = state.lock.lock().await;
+                        state
+                            .store
+                            .load_or_create(&workspace_dir)
+                            .map(|rec| {
+                                build_discussion_prompt(
+                                    &rec,
+                                    &SessionContext::default(),
+                                    &user_message,
+                                )
+                            })
+                            .unwrap_or_else(|_| user_message.clone())
+                    };
+                    request_sampling_reply(
+                        &peer,
+                        "You are the concise piqado Discussion assistant.",
+                        &prompt,
+                        1024,
+                    )
+                    .await
+                } else {
+                    run_discussion_child(&state, &workspace_dir, &user_message, pi_bin.as_deref())
+                        .await
+                }
+            } else {
+                run_discussion_child(&state, &workspace_dir, &user_message, pi_bin.as_deref()).await
+            };
+
+            let (reply_text, reason) = match reply_result {
+                Ok(text) => (text, "discussion_replied"),
+                Err(err) => (
+                    format!("(Discussion agent unavailable: {err})"),
+                    "discussion_error",
+                ),
+            };
+
+            let _guard = state.lock.lock().await;
+            if let Ok(mut record) = state.store.load_or_create(&workspace_dir) {
+                let mut board = record.to_board();
+                if board.add_discussion_reply(MessageFrom::Agent, reply_text) {
+                    record.apply_board(&board);
+                    if state.store.save(&record).is_ok() {
+                        emit_board_updated(&state, &record, reason);
+                    }
+                }
+            }
+        });
+    }
+}
+
+async fn run_discussion_child(
+    state: &DaemonState,
+    workspace_dir: &Path,
+    user_message: &str,
+    pi_bin: Option<&Path>,
+) -> Result<String, AgentError> {
+    let ctx = request_context_via_bridge(state, workspace_dir, Duration::from_secs(3))
+        .await
+        .unwrap_or_default();
+    let prompt = {
+        let _guard = state.lock.lock().await;
+        state
+            .store
+            .load_or_create(workspace_dir)
+            .map(|rec| build_discussion_prompt(&rec, &ctx, user_message))
+            .unwrap_or_else(|_| user_message.to_string())
+    };
+    run_pi_rpc(state, workspace_dir, &prompt, &ctx, pi_bin).await
+}
+
+fn build_discussion_prompt(
+    record: &BoardRecord,
+    ctx: &SessionContext,
+    user_message: &str,
+) -> String {
+    let mut parts = vec![format!(
+        "You are the piqado Discussion assistant for workspace `{}`.\n\
+         Answer the user's message concisely and directly for the Discussion panel.\n\
+         Use the live session context, current board state, and read-only repo tools if needed. Do not modify files.",
+        record.workspace_dir
+    )];
+
+    if let Some(first) = ctx.first_user_message.as_deref().filter(|s| !s.is_empty()) {
+        parts.push(format!("Session goal (first user message):\n{first}"));
+    }
+    if !ctx.recent_replies.is_empty() {
+        parts.push(format!(
+            "Recent session replies:\n{}",
+            ctx.recent_replies.join("\n---\n")
+        ));
+    }
+
+    if !record.questions.is_empty() {
+        let mut qs = String::from("Current board questions:");
+        for q in &record.questions {
+            qs.push_str(&format!("\n- {} [{:?}]: {}", q.code, q.status, q.question));
+            if let Some(ans) = &q.answer {
+                qs.push_str(&format!(" -> {ans}"));
+            }
+        }
+        parts.push(qs);
+    }
+
+    if !record.summary.thread.is_empty() {
+        let mut thread = String::from("Discussion thread so far:");
+        for m in record.summary.thread.iter().rev().take(12).rev() {
+            let who = match m.from {
+                MessageFrom::User => "user",
+                MessageFrom::Agent => "agent",
+                MessageFrom::Session => "session",
+            };
+            thread.push_str(&format!("\n{who}: {}", m.text));
+        }
+        parts.push(thread);
+    }
+
+    parts.push(format!("Latest user message to reply to:\n{user_message}"));
+    parts.join("\n\n")
 }
 
 pub fn token_path(data_dir: &Path) -> PathBuf {
@@ -629,7 +765,6 @@ fn dispatch_rpc(
                 truncate_summary(&p.text, 40)
             };
             let steer_text = p.text.clone();
-            let steer_images = p.images.clone();
             board.add_steer_with_images(p.text, p.images);
             let summary = board.summary_snapshot();
             record.apply_board(&board);
@@ -637,35 +772,27 @@ fn dispatch_rpc(
             state
                 .store
                 .append_checkpoint(&record, "steer", &format!("Steered: {preview}"))?;
-            let _ = state.events.send(DaemonEvent {
-                kind: "summary_steer".to_string(),
-                workspace_key: Some(record.workspace_key.clone()),
-                board_id: Some(record.board_id.clone()),
-                data: serde_json::json!({
-                    "text": steer_text,
-                    "images": steer_images,
-                }),
-            });
             emit_board_updated(state, &record, "summary_steered");
+            state.spawn_discussion_agent(p.workspace_dir, steer_text);
             Ok(serde_json::to_value(summary)?)
         }
         "summary.update" => {
             #[derive(Deserialize)]
+            #[serde(untagged)]
+            #[allow(dead_code)]
+            enum ReplyInput {
+                Text(String),
+                Object { text: String },
+            }
+            #[derive(Deserialize)]
+            #[allow(dead_code)]
             struct P {
                 #[serde(alias = "workspace")]
                 workspace_dir: PathBuf,
-                reply: String,
+                reply: ReplyInput,
             }
-            let p: P = serde_json::from_value(params)?;
-            let mut record = state.store.load_or_create(&p.workspace_dir)?;
-            let mut board = record.to_board();
-            let appended = board.add_steer_reply(p.reply);
-            if appended {
-                record.apply_board(&board);
-                state.store.save(&record)?;
-                emit_board_updated(state, &record, "summary_replied");
-            }
-            Ok(serde_json::json!({ "ok": true, "appended": appended }))
+            let _p: P = serde_json::from_value(params)?;
+            Ok(serde_json::json!({ "ok": true }))
         }
         "board.add_message" => {
             #[derive(Deserialize)]

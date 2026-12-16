@@ -235,3 +235,138 @@ sys.stdout.flush()
     let _ = shutdown.send(());
     handle.abort();
 }
+
+#[tokio::test]
+async fn discussion_steer_spawns_child_agent_with_real_pi_rpc_events_and_no_session_steer() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("data");
+    let ws = tmp.path().join("ws-discussion");
+    fs::create_dir_all(&ws).unwrap();
+
+    // Mock real `pi --mode rpc --no-session --tools read,grep,find,ls` protocol
+    let mock_pi = tmp.path().join("mock-real-pi");
+    fs::write(
+        &mock_pi,
+        r#"#!/usr/bin/env python3
+import json, os, sys
+
+assert "--mode" in sys.argv and "rpc" in sys.argv
+assert "--no-session" in sys.argv
+assert "--tools" in sys.argv
+assert os.environ.get("PIQADO_CHILD_AGENT") == "1"
+
+init = json.loads(sys.stdin.readline())
+assert init["type"] == "prompt"
+assert "Build CSV export" in init["message"]
+assert "can you see this message" in init["message"]
+
+sys.stdout.write(json.dumps({"type": "response", "command": "prompt", "success": True}) + "\n")
+sys.stdout.write(json.dumps({
+    "type": "message_end",
+    "message": {"role": "assistant", "content": [{"type": "text", "text": "Yes, replying directly in Discussion!"}]}
+}) + "\n")
+sys.stdout.write(json.dumps({"type": "agent_end", "messages": []}) + "\n")
+sys.stdout.flush()
+"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&mock_pi, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::env::set_var("PIQADO_PI_BIN", &mock_pi);
+
+    let (addr, token, _state, shutdown, handle) = spawn_daemon_task_with_state(data_dir.clone(), 0)
+        .await
+        .unwrap();
+    let daemon = DaemonClient::new(addr.to_string(), addr.port(), token.clone(), data_dir);
+
+    let sse_resp = reqwest::Client::new()
+        .get(format!("http://{addr}/events"))
+        .header("x-piqado-workspace", ws.to_string_lossy().as_ref())
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    let mut sse_stream = sse_resp.bytes_stream();
+    let _ = sse_stream.next().await; // connected
+
+    let bridge_daemon = daemon.clone();
+    let sse_task = tokio::spawn(async move {
+        let mut saw_summary_steer = false;
+        let mut saw_discussion_replied = false;
+        while let Some(Ok(chunk)) = sse_stream.next().await {
+            let text = String::from_utf8_lossy(&chunk);
+            if text.contains("event: summary_steer") {
+                saw_summary_steer = true;
+            }
+            for line in text.lines() {
+                if let Some(json_str) = line.strip_prefix("data:") {
+                    if let Ok(evt) = serde_json::from_str::<serde_json::Value>(json_str.trim()) {
+                        if evt["kind"] == "context_request" {
+                            let req_id = evt["data"]["request_id"].as_str().unwrap();
+                            // Exercise camelCase `context.respond` payload sent by pi-piqado
+                            bridge_daemon
+                                .rpc(
+                                    "context.respond",
+                                    serde_json::json!({
+                                        "requestId": req_id,
+                                        "firstUserMessage": "Build CSV export",
+                                        "recentReplies": ["Using UTF-8"],
+                                        "availableModels": ["antigravity/gemini-4-neon"],
+                                        "activeModel": "antigravity/gemini-4-neon",
+                                    }),
+                                )
+                                .await
+                                .unwrap();
+                        } else if evt["kind"] == "board_updated"
+                            && evt["data"]["reason"] == "discussion_replied"
+                        {
+                            saw_discussion_replied = true;
+                            return (saw_summary_steer, saw_discussion_replied);
+                        }
+                    }
+                }
+            }
+        }
+        (saw_summary_steer, saw_discussion_replied)
+    });
+
+    daemon
+        .rpc(
+            "board.steer",
+            serde_json::json!({
+                "workspace_dir": ws,
+                "text": "can you see this message",
+            }),
+        )
+        .await
+        .unwrap();
+
+    let (saw_summary_steer, saw_discussion_replied) =
+        tokio::time::timeout(Duration::from_secs(5), sse_task)
+            .await
+            .unwrap()
+            .unwrap();
+    assert!(
+        !saw_summary_steer,
+        "board.steer must not emit summary_steer"
+    );
+    assert!(saw_discussion_replied, "expected discussion_replied event");
+
+    let board_val = daemon
+        .rpc("board.get", serde_json::json!({ "workspace_dir": ws }))
+        .await
+        .unwrap();
+    let thread = board_val["summary"]["thread"].as_array().unwrap();
+    assert_eq!(thread.len(), 2);
+    assert_eq!(thread[0]["from"], "user");
+    assert_eq!(thread[0]["text"], "can you see this message");
+    assert_eq!(thread[1]["from"], "agent");
+    assert_eq!(thread[1]["text"], "Yes, replying directly in Discussion!");
+
+    std::env::remove_var("PIQADO_PI_BIN");
+    let _ = shutdown.send(());
+    handle.abort();
+}
