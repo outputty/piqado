@@ -311,3 +311,123 @@ async fn keyboard_and_mouse_actions_update_daemon_and_preserve_drafts_on_sse() {
     let _ = shutdown.send(());
     handle.abort();
 }
+
+#[test]
+fn v2_delta_patching_task_switching_and_readonly_mutation_guard() {
+    use piqado::domain::{
+        DomainEvent, EventEnvelope, Project, Session, SessionStatus, Task, TodoStatus,
+        UpsertProjectInput,
+    };
+
+    let project = Project::new(UpsertProjectInput {
+        id: "proj-1".into(),
+        name: "piqado".into(),
+        repo_root: Some("/tmp/piqado".into()),
+    })
+    .unwrap();
+    let session = Session::new("sess-1", "proj-1", Some("live-agent".into())).unwrap();
+    let task1 = Task::new("task-1", "proj-1", "Task One").unwrap();
+
+    let mut app = App::new(vec![]);
+    app.apply_v2_snapshot(Some(project), Some(session), Some(task1), vec![], 10);
+
+    // 1. TodoUpserted & TodoDeleted patch App state directly without board.list refetches
+    let upsert_env = EventEnvelope::new(
+        11,
+        "proj-1",
+        None,
+        Some("task-1".into()),
+        DomainEvent::TodoUpserted {
+            project_id: "proj-1".into(),
+            task_id: "task-1".into(),
+            todo_id: "td-live".into(),
+            title: "Wire SSE deltas".into(),
+            status: "in_progress".into(),
+        },
+    );
+    app.apply_v2_delta(&upsert_env);
+    assert_eq!(app.v2.todos.len(), 1);
+    assert_eq!(app.v2.todos[0].subject, "Wire SSE deltas");
+    assert_eq!(app.v2.todos[0].status, TodoStatus::InProgress);
+
+    let done_env = EventEnvelope::new(
+        12,
+        "proj-1",
+        None,
+        Some("task-1".into()),
+        DomainEvent::TodoUpserted {
+            project_id: "proj-1".into(),
+            task_id: "task-1".into(),
+            todo_id: "td-live".into(),
+            title: "Wire SSE deltas".into(),
+            status: "completed".into(),
+        },
+    );
+    app.apply_v2_delta(&done_env);
+    assert_eq!(app.v2.todos[0].status, TodoStatus::Completed);
+
+    let del_env = EventEnvelope::new(
+        13,
+        "proj-1",
+        None,
+        Some("task-1".into()),
+        DomainEvent::TodoDeleted {
+            project_id: "proj-1".into(),
+            task_id: "task-1".into(),
+            todo_id: "td-live".into(),
+        },
+    );
+    app.apply_v2_delta(&del_env);
+    assert!(app.v2.todos.is_empty());
+
+    // 2. SessionActiveTaskChanged for uncached task returns Some(task_id) for single snapshot fetch
+    let switch_env = EventEnvelope::new(
+        14,
+        "proj-1",
+        Some("sess-1".into()),
+        Some("task-uncached".into()),
+        DomainEvent::SessionActiveTaskChanged {
+            project_id: "proj-1".into(),
+            session_id: "sess-1".into(),
+            task_id: Some("task-uncached".into()),
+        },
+    );
+    assert_eq!(
+        app.apply_v2_delta(&switch_env),
+        Some("task-uncached".to_string())
+    );
+
+    // 3. Transitioning to ReadOnly blocks mutating actions while preserving navigation and quit
+    let ro_env = EventEnvelope::new(
+        15,
+        "proj-1",
+        Some("sess-1".into()),
+        None,
+        DomainEvent::SessionStatusChanged {
+            project_id: "proj-1".into(),
+            session_id: "sess-1".into(),
+            status: SessionStatus::ReadOnly,
+        },
+    );
+    app.apply_v2_delta(&ro_env);
+    assert!(app.is_readonly());
+
+    // Mutating keys are blocked
+    assert_eq!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('S'), KeyModifiers::NONE)),
+        None
+    );
+    assert_eq!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE)),
+        None
+    );
+    assert!(!app.modal.is_discussion());
+
+    // Navigation (`t` to Todos) and Quit (`q`) still work in read-only mode
+    app.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE));
+    assert_eq!(app.active_page, ActivePage::Todos);
+    assert_eq!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE)),
+        Some(TuiAction::Quit)
+    );
+}

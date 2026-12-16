@@ -24,6 +24,7 @@ use tokio::sync::mpsc;
 
 use crate::board::AnswerBy;
 use crate::daemon::{ensure_daemon, DaemonClient};
+use crate::domain::{EventEnvelope, Project, Session, Task, TodoItem};
 use crate::store::BoardRecord;
 use crate::tui::app::{normalize_points, ActivePage, App, Focus, ResizeHandle, TuiAction};
 use crate::tui::components::layout::{
@@ -35,8 +36,23 @@ use crate::tui::components::modals::{
 };
 use crate::tui::components::pages::{
     render_action_log, render_question_page, render_section_page, render_summary_page,
+    render_todos_page,
 };
 use crate::tui::components::ui::dim_backdrop;
+
+struct V2SnapshotPayload {
+    project: Option<Project>,
+    session: Option<Session>,
+    task: Option<Task>,
+    todos: Vec<TodoItem>,
+    last_seq: u64,
+}
+
+struct V2TaskSnapshotPayload {
+    task: Task,
+    todos: Vec<TodoItem>,
+    last_seq: u64,
+}
 
 enum AppEvent {
     BoardsUpdated(Vec<BoardRecord>),
@@ -45,6 +61,9 @@ enum AppEvent {
         workspace_key: String,
         code: Option<String>,
     },
+    V2Snapshot(Box<V2SnapshotPayload>),
+    V2TaskSnapshot(Box<V2TaskSnapshotPayload>),
+    V2Delta(Box<EventEnvelope>),
     ActionError(String),
 }
 
@@ -139,10 +158,14 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     app.layout.main_area = workspace_area;
 
     let (Some(record), Some(board)) = (current_record, current_board) else {
-        frame.render_widget(
-            Paragraph::new("No active boards yet. Ask a question via MCP to start."),
-            workspace_area,
-        );
+        if app.active_page == ActivePage::Todos {
+            render_todos_page(frame, workspace_area, app);
+        } else {
+            frame.render_widget(
+                Paragraph::new("No active boards yet. Ask a question via MCP to start."),
+                workspace_area,
+            );
+        }
         render_toolbar(frame, toolbar_area, app);
         capture_and_highlight(frame, app);
         return;
@@ -153,6 +176,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     } else if app.zoomed {
         match app.active_page.clone() {
             ActivePage::Summary => render_summary_page(frame, workspace_area, app, &board),
+            ActivePage::Todos => render_todos_page(frame, workspace_area, app),
             ActivePage::Section(sec) => {
                 render_section_page(frame, workspace_area, app, &board, &sec)
             }
@@ -202,6 +226,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
 
         match app.active_page.clone() {
             ActivePage::Summary => render_summary_page(frame, page_area, app, &board),
+            ActivePage::Todos => render_todos_page(frame, page_area, app),
             ActivePage::Section(sec) => render_section_page(frame, page_area, app, &board, &sec),
             ActivePage::Question(code) => {
                 render_question_page(frame, page_area, app, &board, &code)
@@ -545,6 +570,164 @@ async fn fetch_boards(client: &DaemonClient) -> Result<Vec<BoardRecord>, String>
     serde_json::from_value(val).map_err(|e| e.to_string())
 }
 
+async fn v2_rpc_call(
+    client: &DaemonClient,
+    method: &str,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let resp = client
+        .http_client()
+        .post(format!("{}/v2/rpc", client.base_url()))
+        .bearer_auth(&client.token)
+        .json(&serde_json::json!({ "method": method, "params": params }))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    let body: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+    if body.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+        Ok(body.get("data").cloned().unwrap_or(serde_json::Value::Null))
+    } else {
+        Err(body
+            .get("message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("v2 rpc failed")
+            .to_string())
+    }
+}
+
+async fn fetch_v2_task_snapshot(
+    client: &DaemonClient,
+    task_id: &str,
+) -> Result<(Task, Vec<TodoItem>, u64), String> {
+    let data = v2_rpc_call(
+        client,
+        "task.snapshot",
+        serde_json::json!({ "task_id": task_id }),
+    )
+    .await?;
+    let last_seq = data.get("last_seq").and_then(|v| v.as_u64()).unwrap_or(0);
+    let task: Task = serde_json::from_value(data["task"].clone()).map_err(|e| e.to_string())?;
+    let todos: Vec<TodoItem> = data
+        .get("todos")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    Ok((task, todos, last_seq))
+}
+
+async fn bootstrap_v2_snapshot(client: &DaemonClient) -> Option<AppEvent> {
+    let list = v2_rpc_call(client, "project.list", serde_json::json!({}))
+        .await
+        .ok()?;
+    let last_seq = list.get("last_seq").and_then(|v| v.as_u64()).unwrap_or(0);
+    let projects: Vec<Project> = serde_json::from_value(list.get("projects")?.clone()).ok()?;
+    let project = projects.into_iter().next()?;
+
+    let sessions_val = v2_rpc_call(
+        client,
+        "session.list",
+        serde_json::json!({ "project_id": project.id }),
+    )
+    .await
+    .ok()?;
+    let sessions: Vec<Session> = serde_json::from_value(sessions_val).ok()?;
+    let session = sessions.into_iter().next();
+
+    let (task, todos, seq) =
+        if let Some(tid) = session.as_ref().and_then(|s| s.active_task_id.as_deref()) {
+            match fetch_v2_task_snapshot(client, tid).await {
+                Ok((t, td, s)) => (Some(t), td, last_seq.max(s)),
+                Err(_) => (None, Vec::new(), last_seq),
+            }
+        } else {
+            (None, Vec::new(), last_seq)
+        };
+
+    Some(AppEvent::V2Snapshot(Box::new(V2SnapshotPayload {
+        project: Some(project),
+        session,
+        task,
+        todos,
+        last_seq: seq,
+    })))
+}
+
+fn spawn_v2_sse_listener(client: DaemonClient, tx: mpsc::Sender<AppEvent>) {
+    tokio::spawn(async move {
+        let mut last_event_id: Option<u64> = None;
+        if let Some(snap) = bootstrap_v2_snapshot(&client).await {
+            if let AppEvent::V2Snapshot(ref p) = snap {
+                last_event_id = Some(p.last_seq);
+            }
+            if tx.send(snap).await.is_err() {
+                return;
+            }
+        }
+
+        let mut backoff = Duration::from_millis(250);
+        loop {
+            let mut req = client
+                .http_client()
+                .get(format!("{}/v2/events", client.base_url()))
+                .bearer_auth(&client.token);
+            if let Some(id) = last_event_id {
+                req = req.header("Last-Event-ID", id.to_string());
+            }
+            if let Ok(resp) = req.send().await {
+                backoff = Duration::from_millis(250);
+                let mut stream = resp.bytes_stream();
+                let mut sse_buf = String::new();
+                while let Some(Ok(chunk)) = stream.next().await {
+                    sse_buf.push_str(&String::from_utf8_lossy(&chunk));
+                    while let Some(sep) = sse_buf.find("\n\n") {
+                        let frame_str = sse_buf[..sep].to_string();
+                        sse_buf.drain(..sep + 2);
+                        let mut event_name = String::new();
+                        let mut data_lines = Vec::new();
+                        for line in frame_str.lines() {
+                            if let Some(ev) = line.strip_prefix("event:") {
+                                event_name = ev.trim().to_string();
+                            } else if let Some(d) = line.strip_prefix("data:") {
+                                data_lines.push(d.trim());
+                            }
+                        }
+                        if event_name == "resync_required" {
+                            if let Some(snap) = bootstrap_v2_snapshot(&client).await {
+                                if let AppEvent::V2Snapshot(ref p) = snap {
+                                    last_event_id = Some(p.last_seq);
+                                }
+                                if tx.send(snap).await.is_err() {
+                                    return;
+                                }
+                            }
+                            continue;
+                        }
+                        if data_lines.is_empty() {
+                            continue;
+                        }
+                        let payload = data_lines.join("\n");
+                        if let Ok(envelope) = serde_json::from_str::<EventEnvelope>(&payload) {
+                            last_event_id = Some(envelope.seq);
+                            if tx
+                                .send(AppEvent::V2Delta(Box::new(envelope)))
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+            if tx.is_closed() {
+                return;
+            }
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(Duration::from_secs(2));
+        }
+    });
+}
+
 pub async fn run_tui(
     data_dir: Option<PathBuf>,
     port: Option<u16>,
@@ -553,7 +736,10 @@ pub async fn run_tui(
     let boards = fetch_boards(&client).await.unwrap_or_default();
     let mut app = App::new(boards);
 
-    let (tx, mut rx) = mpsc::channel::<AppEvent>(32);
+    let (tx, mut rx) = mpsc::channel::<AppEvent>(64);
+
+    // Background v2 reactive delta SSE listener (snapshot bootstrap + Last-Event-ID replay).
+    spawn_v2_sse_listener(client.clone(), tx.clone());
 
     // Background SSE listener with reconnect backoff so disconnects self-heal.
     let sse_client = client.clone();
@@ -728,6 +914,33 @@ pub async fn run_tui(
                         workspace_key,
                         code,
                     } => app.focus_workspace(boards, &workspace_key, code.as_deref()),
+                    AppEvent::V2Snapshot(p) => {
+                        app.apply_v2_snapshot(p.project, p.session, p.task, p.todos, p.last_seq)
+                    }
+                    AppEvent::V2TaskSnapshot(p) => {
+                        app.apply_v2_task_snapshot(p.task, p.todos, p.last_seq)
+                    }
+                    AppEvent::V2Delta(envelope) => {
+                        if let Some(new_task_id) = app.apply_v2_delta(&envelope) {
+                            let c = client.clone();
+                            let tx_clone = tx.clone();
+                            tokio::spawn(async move {
+                                if let Ok((task, todos, last_seq)) =
+                                    fetch_v2_task_snapshot(&c, &new_task_id).await
+                                {
+                                    let _ = tx_clone
+                                        .send(AppEvent::V2TaskSnapshot(Box::new(
+                                            V2TaskSnapshotPayload {
+                                                task,
+                                                todos,
+                                                last_seq,
+                                            },
+                                        )))
+                                        .await;
+                                }
+                            });
+                        }
+                    }
                     AppEvent::ActionError(msg) => app.status_message = Some(msg),
                 }
                 dirty = true;
