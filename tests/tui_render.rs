@@ -693,4 +693,18 @@ fn summary_before_after_padding_and_clickable_pr_urls() {
             "https://github.com/outputty/piqado/pull/12".into()
         ))
     );
+
+    // When content overflows vertically, the scrollbar renders in subtle DarkGray (not white).
+    let mut short = Terminal::new(TestBackend::new(120, 14)).unwrap();
+    short.draw(|f| render(f, &mut app)).unwrap();
+    let short_q = app.layout.question_area.unwrap();
+    // Scrollbar sits on the rightmost inner column (border=1, right padding=2 -> x + width - 4).
+    let sb_x = short_q.x + short_q.width - 4;
+    let sb_cell = &short.backend().buffer()[(sb_x, short_q.y + 2)];
+    assert!(
+        matches!(sb_cell.symbol(), "┃" | "│"),
+        "expected subtle scrollbar glyph, got {:?}",
+        sb_cell.symbol()
+    );
+    assert_eq!(sb_cell.fg, ratatui::style::Color::DarkGray);
 }
