@@ -134,7 +134,7 @@ fn renders_sidebar_question_section_summary_and_narrow_autocollapse() {
 
     // Pressing `p` opens the Project & Workspace Switcher modal showing all projects (`alpha`, `beta`)
     app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
-    assert!(app.project_picker_open);
+    assert!(app.modal.is_project_picker());
     term.draw(|f| render(f, &mut app)).unwrap();
     let txt_proj = buffer_text(&term);
     assert!(txt_proj.contains("Projects  ["));
@@ -145,7 +145,7 @@ fn renders_sidebar_question_section_summary_and_narrow_autocollapse() {
         app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
     }
     app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-    assert!(!app.project_picker_open);
+    assert!(!app.modal.is_project_picker());
     assert_eq!(app.active_project_name().as_deref(), Some("beta"));
     assert!(app.is_welcome_screen());
     // Pressing Enter on the Welcome screen opens beta's worktree
@@ -164,7 +164,7 @@ fn renders_sidebar_question_section_summary_and_narrow_autocollapse() {
 
     // Pressing `i` opens the worktree-based Discussion window with dimmed backdrop; `Esc` closes it
     app.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
-    assert!(app.discussion_open);
+    assert!(app.modal.is_discussion());
     term.draw(|f| render(f, &mut app)).unwrap();
     let txt_disc = buffer_text(&term);
     assert!(app.layout.discussion_window_area.is_some());
@@ -175,7 +175,7 @@ fn renders_sidebar_question_section_summary_and_narrow_autocollapse() {
         .modifier
         .contains(ratatui::style::Modifier::DIM));
     app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-    assert!(!app.discussion_open);
+    assert!(!app.modal.is_discussion());
 
     // Freeform answer field expands up to 5 content lines (height 7) on Shift+Enter, then caps
     app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
@@ -261,12 +261,12 @@ fn expanded_answers_modal_unwraps_details_and_supports_selection_and_freeform() 
     term.draw(|f| render(f, &mut app)).unwrap();
 
     // Initially closed
-    assert!(!app.answers_modal_open);
+    assert!(!app.modal.is_answers());
     assert!(app.layout.answers_modal_area.is_none());
 
     // Pressing `e` opens the Expanded Answers modal with dimmed backdrop and unwrapped paragraphs
     app.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
-    assert!(app.answers_modal_open);
+    assert!(app.modal.is_answers());
     term.draw(|f| render(f, &mut app)).unwrap();
     let txt = buffer_text(&term);
     assert!(app.layout.answers_modal_area.is_some());
@@ -319,7 +319,7 @@ fn expanded_answers_modal_unwraps_details_and_supports_selection_and_freeform() 
     let freeform_act = app
         .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
         .expect("Enter in modal freeform composer should submit");
-    assert!(app.answers_modal_open);
+    assert!(app.modal.is_answers());
     assert!(!app.is_composing());
     match freeform_act {
         TuiAction::Answer { notes, .. } => assert_eq!(notes.as_deref(), Some("use gzip")),
@@ -328,7 +328,7 @@ fn expanded_answers_modal_unwraps_details_and_supports_selection_and_freeform() 
 
     // Pressing Esc closes the modal
     app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-    assert!(!app.answers_modal_open);
+    assert!(!app.modal.is_answers());
 
     // Re-open and click outside the modal to close it
     app.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
@@ -339,7 +339,7 @@ fn expanded_answers_modal_unwraps_details_and_supports_selection_and_freeform() 
         row: 0,
         modifiers: KeyModifiers::NONE,
     });
-    assert!(!app.answers_modal_open);
+    assert!(!app.modal.is_answers());
 }
 
 #[test]
@@ -510,7 +510,7 @@ fn header_project_tab_open_worktrees_and_activity_sorting() {
     app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
     assert_eq!(app.focus, Focus::Project);
     app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-    assert!(app.project_picker_open);
+    assert!(app.modal.is_project_picker());
     term.draw(|f| render(f, &mut app)).unwrap();
     let picker_txt = buffer_text(&term);
     // All projects are listed in the project picker
@@ -520,7 +520,7 @@ fn header_project_tab_open_worktrees_and_activity_sorting() {
     // Select `other-proj` (which has 0 open worktrees yet) -> shows single-container Welcome screen!
     app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
     app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-    assert!(!app.project_picker_open);
+    assert!(!app.modal.is_project_picker());
     assert_eq!(app.active_project_name().as_deref(), Some("other-proj"));
     assert!(app.is_welcome_screen());
 
@@ -735,11 +735,11 @@ fn discussion_options_popup_activates_first_answer_and_submits_with_arrows_enter
     assert!(txt.contains("▸ 1. Answer Q1"));
     assert!(txt.contains("  2. Answer Q3"));
     assert!(txt.contains("  3. Drop both"));
-    assert_eq!(app.discussion_choice_idx, 0);
+    assert_eq!(app.discussion_choice_idx(), 0);
 
     // Down selects the second option; Enter immediately submits it
     app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
-    assert_eq!(app.discussion_choice_idx, 1);
+    assert_eq!(app.discussion_choice_idx(), 1);
     let act = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert_eq!(
         act,
@@ -749,4 +749,47 @@ fn discussion_options_popup_activates_first_answer_and_submits_with_arrows_enter
             choice: "Answer Q3".to_string(),
         })
     );
+}
+
+#[test]
+fn workspace_state_isolation_and_markdown_cache() {
+    let boards = sample_records();
+    let mut app = App::new(boards);
+
+    // Select option 0 on Q1 in worktree 0 (alpha)
+    app.select_board(0);
+    app.set_active_page(ActivePage::Question("Q1".into()));
+    let q1_alpha = app
+        .current_board()
+        .unwrap()
+        .to_board()
+        .get("Q1")
+        .unwrap()
+        .clone();
+    app.toggle_option(&q1_alpha, 0);
+    assert_eq!(app.selected_for("Q1"), &[0]);
+
+    // Switching to worktree 1 (beta) must not leak alpha's Q1 selection
+    app.select_board(1);
+    assert!(app.selected_for("Q1").is_empty());
+
+    // Returning to worktree 0 preserves alpha's Q1 selection
+    app.select_board(0);
+    assert_eq!(app.selected_for("Q1"), &[0]);
+
+    // ActiveModal enforces exclusivity: opening Discussion replaces Answers modal cleanly
+    app.open_answers_modal();
+    assert!(app.modal.is_answers());
+    assert!(!app.modal.is_discussion());
+    app.open_discussion();
+    assert!(app.modal.is_discussion());
+    assert!(!app.modal.is_answers());
+    app.close_discussion();
+    assert!(!app.modal.is_open());
+
+    // Markdown renderer memoization returns identical output across repeated calls
+    let md = "Paragraph\n\n```rust\nfn main() { println!(\"hi\"); }\n```\n";
+    let first = piqado::tui::markdown::render_markdown_with_width(md, false, Some(60));
+    let second = piqado::tui::markdown::render_markdown_with_width(md, false, Some(60));
+    assert_eq!(first, second);
 }

@@ -213,7 +213,7 @@ async fn keyboard_and_mouse_actions_update_daemon_and_preserve_drafts_on_sse() {
 
     // Close Discussion window, then open on Summary and test Shift+Enter multiline steer
     kb_app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-    assert!(!kb_app.discussion_open);
+    assert!(!kb_app.modal.is_discussion());
     kb_app.set_active_page(ActivePage::Summary);
     kb_app.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
     for ch in "line 1".chars() {
@@ -259,7 +259,7 @@ async fn keyboard_and_mouse_actions_update_daemon_and_preserve_drafts_on_sse() {
             .is_none(),
         "r in ActionLog should open Revert Confirmation modal first"
     );
-    assert_eq!(kb_app.revert_modal_seq, Some(1));
+    assert_eq!(kb_app.modal.revert_seq(), Some(1));
     term.draw(|f| render(f, &mut kb_app)).unwrap();
     assert!(kb_app.layout.revert_modal_area.is_some());
     assert!(kb_app.layout.revert_confirm_button.is_some());
@@ -267,7 +267,7 @@ async fn keyboard_and_mouse_actions_update_daemon_and_preserve_drafts_on_sse() {
     let revert_act = kb_app
         .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
         .expect("Enter in Revert Confirmation modal should emit RevertCheckpoint");
-    assert_eq!(kb_app.revert_modal_seq, None);
+    assert_eq!(kb_app.modal.revert_seq(), None);
     assert!(matches!(
         revert_act,
         TuiAction::RevertCheckpoint { seq: 1, .. }

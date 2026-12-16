@@ -5,7 +5,14 @@ use ratatui::widgets::{Block, Borders, Clear, Padding, Paragraph};
 use ratatui::Frame;
 
 use crate::tui::app::{self, App};
-use crate::tui::components::ui::{centered_rect, render_scrollable_lines};
+use crate::tui::components::ui::{centered_rect, render_scrollable, ScrollState};
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ProjectPickerState {
+    pub query: String,
+    pub selected: usize,
+    pub scroll: ScrollState,
+}
 
 pub fn render_project_picker(frame: &mut Frame, full: Rect, app: &mut App) {
     app.layout.project_picker_area = None;
@@ -40,7 +47,14 @@ pub fn render_project_picker(frame: &mut Frame, full: Rect, app: &mut App) {
     let filter_area = chunks[0];
     let list_area = chunks[2];
 
-    let filter_line = if app.project_picker_query.is_empty() {
+    let (query, selected, mut scroll_state) = match &app.modal {
+        crate::tui::components::modals::ActiveModal::ProjectPicker(st) => {
+            (st.query.clone(), st.selected, st.scroll)
+        }
+        _ => return,
+    };
+
+    let filter_line = if query.is_empty() {
         Line::from(vec![
             Span::styled("Filter: ", Style::default().fg(Color::Magenta)),
             Span::styled("Type project name...", Style::default().fg(Color::DarkGray)),
@@ -49,7 +63,7 @@ pub fn render_project_picker(frame: &mut Frame, full: Rect, app: &mut App) {
         Line::from(vec![
             Span::styled("Filter: ", Style::default().fg(Color::Magenta)),
             Span::styled(
-                format!("{}█", app.project_picker_query),
+                format!("{query}█"),
                 Style::default()
                     .fg(Color::White)
                     .add_modifier(Modifier::BOLD),
@@ -72,7 +86,7 @@ pub fn render_project_picker(frame: &mut Frame, full: Rect, app: &mut App) {
     let mut selected_line_idx = 0usize;
 
     for (idx, group) in groups.iter().enumerate() {
-        let is_selected = idx == app.project_picker_selected;
+        let is_selected = idx == selected;
         let is_active = group.name == active_proj;
         if is_selected {
             selected_line_idx = lines.len();
@@ -123,22 +137,20 @@ pub fn render_project_picker(frame: &mut Frame, full: Rect, app: &mut App) {
     } else {
         let target = selected_line_idx as u16;
         let view_h = list_area.height;
-        if target < app.project_picker_scroll {
-            app.project_picker_scroll = target;
-        } else if target >= app.project_picker_scroll.saturating_add(view_h) {
-            app.project_picker_scroll = target.saturating_sub(view_h.saturating_sub(1));
+        if target < scroll_state.offset {
+            scroll_state.offset = target;
+        } else if target >= scroll_state.offset.saturating_add(view_h) {
+            scroll_state.offset = target.saturating_sub(view_h.saturating_sub(1));
         }
     }
 
-    render_scrollable_lines(
-        frame,
-        list_area,
-        &mut app.project_picker_scroll,
-        &mut app.project_picker_scroll_max,
-        lines,
-    );
+    render_scrollable(frame, list_area, &mut scroll_state, lines);
 
-    let scroll = app.project_picker_scroll as usize;
+    if let crate::tui::components::modals::ActiveModal::ProjectPicker(st) = &mut app.modal {
+        st.scroll = scroll_state;
+    }
+
+    let scroll = scroll_state.offset as usize;
     for (line_idx, project_name) in row_hits {
         if line_idx >= scroll {
             let rel_y = (line_idx - scroll) as u16;

@@ -6,7 +6,7 @@ use ratatui::Frame;
 
 use crate::store::BoardRecord;
 use crate::tui::app::{App, Focus};
-use crate::tui::components::ui::render_scrollable_lines;
+use crate::tui::components::ui::render_scrollable;
 
 /// Renders the always-visible workspace-level append-only Action Log (event/checkpoint timeline).
 pub fn render_action_log(frame: &mut Frame, area: Rect, app: &mut App, record: &BoardRecord) {
@@ -14,7 +14,8 @@ pub fn render_action_log(frame: &mut Frame, area: Rect, app: &mut App, record: &
     app.layout.checkpoint_rows.clear();
     app.layout.revert_button = None;
 
-    let is_focused = app.focus == Focus::ActionLog && !app.is_composing() && !app.discussion_open;
+    let is_focused =
+        app.focus == Focus::ActionLog && !app.is_composing() && !app.modal.is_discussion();
     let border = if is_focused {
         Color::Cyan
     } else {
@@ -102,16 +103,12 @@ pub fn render_action_log(frame: &mut Frame, area: Rect, app: &mut App, record: &
         )));
     }
 
-    render_scrollable_lines(
-        frame,
-        list_area,
-        &mut app.action_log_scroll,
-        &mut app.action_log_scroll_max,
-        lines,
-    );
+    let mut log_scroll = app.action_log_scroll();
+    render_scrollable(frame, list_area, &mut log_scroll, lines);
+    app.set_action_log_scroll(log_scroll);
 
     // Record clickable checkpoint rows relative to scroll offset.
-    let scroll = app.action_log_scroll as usize;
+    let scroll = log_scroll.offset as usize;
     for (idx, cp) in record.checkpoints.iter().enumerate() {
         if idx >= scroll {
             let rel_y = (idx - scroll) as u16;

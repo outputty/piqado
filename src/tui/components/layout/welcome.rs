@@ -5,7 +5,7 @@ use ratatui::widgets::{Block, Borders, Padding, Paragraph};
 use ratatui::Frame;
 
 use crate::tui::app::{self, App, Focus};
-use crate::tui::components::ui::{centered_rect, render_scrollable_lines};
+use crate::tui::components::ui::{centered_rect, render_scrollable};
 
 pub fn render_welcome_screen(frame: &mut Frame, area: Rect, app: &mut App) {
     let proj_name = app
@@ -99,21 +99,15 @@ pub fn render_welcome_screen(frame: &mut Frame, area: Rect, app: &mut App) {
 
     let target = selected_line_idx as u16;
     let view_h = inner.height;
-    if target < app.welcome_scroll {
-        app.welcome_scroll = target;
-    } else if target >= app.welcome_scroll.saturating_add(view_h) {
-        app.welcome_scroll = target.saturating_sub(view_h.saturating_sub(1));
+    if target < app.welcome_scroll.offset {
+        app.welcome_scroll.offset = target;
+    } else if target >= app.welcome_scroll.offset.saturating_add(view_h) {
+        app.welcome_scroll.offset = target.saturating_sub(view_h.saturating_sub(1));
     }
 
-    render_scrollable_lines(
-        frame,
-        inner,
-        &mut app.welcome_scroll,
-        &mut app.welcome_scroll_max,
-        lines,
-    );
+    render_scrollable(frame, inner, &mut app.welcome_scroll, lines);
 
-    let scroll = app.welcome_scroll as usize;
+    let scroll = app.welcome_scroll.offset as usize;
     for (line_idx, board_idx) in row_hits {
         if line_idx >= scroll {
             let rel_y = (line_idx - scroll) as u16;

@@ -8,7 +8,23 @@ use ratatui::Frame;
 
 use crate::store::{BoardRecord, Checkpoint};
 use crate::tui::app::App;
-use crate::tui::components::ui::{centered_rect, render_scrollable_lines};
+use crate::tui::components::modals::ActiveModal;
+use crate::tui::components::ui::{centered_rect, render_scrollable, ScrollState};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RevertModalState {
+    pub seq: i32,
+    pub scroll: ScrollState,
+}
+
+impl RevertModalState {
+    pub fn new(seq: i32) -> Self {
+        Self {
+            seq,
+            scroll: ScrollState::default(),
+        }
+    }
+}
 
 /// Renders the Revert Confirmation modal showing the exact diff between the current workspace
 /// state and the target checkpoint snapshot before the user confirms reverting.
@@ -60,13 +76,14 @@ pub fn render_revert_modal(
     let btn_area = chunks[2];
 
     let diff_lines = build_revert_diff_lines(record, cp);
-    render_scrollable_lines(
-        frame,
-        body_area,
-        &mut app.revert_modal_scroll,
-        &mut app.revert_modal_scroll_max,
-        diff_lines,
-    );
+    let mut scroll = match &app.modal {
+        ActiveModal::Revert(st) => st.scroll,
+        _ => ScrollState::default(),
+    };
+    render_scrollable(frame, body_area, &mut scroll, diff_lines);
+    if let ActiveModal::Revert(st) = &mut app.modal {
+        st.scroll = scroll;
+    }
 
     let confirm_lbl = " [Confirm Revert (Enter/y)] ";
     let cancel_lbl = " [Cancel (Esc)] ";

@@ -1,4 +1,7 @@
-use std::sync::OnceLock;
+use std::collections::hash_map::DefaultHasher;
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::sync::{Mutex, OnceLock};
 
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
@@ -8,6 +11,21 @@ use syntect::parsing::SyntaxSet;
 use syntect::util::LinesWithEndings;
 
 use crate::tui::mermaid::render_mermaid_with_width;
+
+type MarkdownCacheKey = (u64, Option<usize>, bool);
+
+const MARKDOWN_CACHE_CAPACITY: usize = 256;
+
+fn markdown_cache() -> &'static Mutex<HashMap<MarkdownCacheKey, Vec<Line<'static>>>> {
+    static CACHE: OnceLock<Mutex<HashMap<MarkdownCacheKey, Vec<Line<'static>>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cache_key(md: &str, show_raw_mermaid: bool, max_width: Option<usize>) -> MarkdownCacheKey {
+    let mut h = DefaultHasher::new();
+    md.hash(&mut h);
+    (h.finish(), max_width, show_raw_mermaid)
+}
 
 fn syntax_set() -> &'static SyntaxSet {
     static SS: OnceLock<SyntaxSet> = OnceLock::new();
@@ -60,7 +78,30 @@ pub fn render_markdown(md: &str, show_raw_mermaid: bool) -> Vec<Line<'static>> {
 }
 
 /// Width-aware markdown renderer so Mermaid diagrams fit inside the target container without wrapping.
+/// Results are memoized by `(content_hash, max_width, show_raw_mermaid)` so unchanged frames skip
+/// re-parsing Markdown, `syntect` syntax highlighting, and `mermaid-text` layout.
 pub fn render_markdown_with_width(
+    md: &str,
+    show_raw_mermaid: bool,
+    max_width: Option<usize>,
+) -> Vec<Line<'static>> {
+    let key = cache_key(md, show_raw_mermaid, max_width);
+    if let Ok(cache) = markdown_cache().lock() {
+        if let Some(hit) = cache.get(&key) {
+            return hit.clone();
+        }
+    }
+    let lines = render_markdown_uncached(md, show_raw_mermaid, max_width);
+    if let Ok(mut cache) = markdown_cache().lock() {
+        if cache.len() >= MARKDOWN_CACHE_CAPACITY {
+            cache.clear();
+        }
+        cache.insert(key, lines.clone());
+    }
+    lines
+}
+
+fn render_markdown_uncached(
     md: &str,
     show_raw_mermaid: bool,
     max_width: Option<usize>,
