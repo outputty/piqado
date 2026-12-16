@@ -1,13 +1,16 @@
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Padding, Paragraph};
+use ratatui::widgets::{Block, Borders, Clear, Padding, Paragraph};
 use ratatui::Frame;
 
 use crate::board::{Question, QuestionBoard, QuestionStatus};
 use crate::tui::app::{ActivePage, App, ComposeTarget, Focus, InputMode};
 use crate::tui::markdown::{highlight_code, render_markdown_with_width};
-use crate::tui::{render_composer, render_scrollable_body, render_scrollable_lines};
+use crate::tui::{
+    centered_rect, render_composer, render_scrollable_body, render_scrollable_lines,
+    wrapped_line_rows,
+};
 
 pub fn render_question_page(
     frame: &mut Frame,
@@ -32,11 +35,14 @@ pub fn render_question_page(
     let ans_key = app.answer_draft_key();
     let input_h = app.composer_height_for(&ans_key);
 
-    // Pre-build Answers lines so we can size the Answers container accurately.
-    let inner_w = area.width.saturating_sub(6) as usize;
+    // Pre-build compact 1-line Answers overview (press `e` for full expanded answers modal).
     let selected_indices = app.effective_selected(q);
     let mut answer_lines: Vec<Line<'static>> = Vec::new();
     let mut option_line_offsets: Vec<(usize, usize)> = Vec::new();
+    let any_details = q
+        .options
+        .iter()
+        .any(|o| o.detail.is_some() || o.context.is_some());
     for (idx, opt) in q.options.iter().enumerate() {
         let letter = char::from(b'A' + (idx as u8));
         let selected = selected_indices.contains(&idx);
@@ -60,6 +66,7 @@ pub fn render_question_page(
         let is_focused = app.focus == Focus::Answers
             && !app.is_composing()
             && !app.discussion_open
+            && !app.answers_modal_open
             && app.focused_option == idx;
         let cursor = if is_focused { "▸" } else { " " };
         let style = if excluded.is_some() {
@@ -76,16 +83,7 @@ pub fn render_question_page(
             Style::default().fg(Color::White)
         };
         let has_details = opt.detail.is_some() || opt.context.is_some();
-        let expanded = app.is_option_expanded(&q.code, idx);
-        let detail_hint = if has_details {
-            if expanded {
-                "  ▾"
-            } else {
-                "  ▸ details (e)"
-            }
-        } else {
-            ""
-        };
+        let detail_hint = if has_details { "  ▸ details (e)" } else { "" };
         answer_lines.push(Line::from(vec![
             Span::styled(
                 format!("{cursor} {marker} {letter}. {}{excl_note}", opt.label),
@@ -93,19 +91,6 @@ pub fn render_question_page(
             ),
             Span::styled(detail_hint, Style::default().fg(Color::DarkGray)),
         ]));
-        if expanded {
-            if let Some(ref detail) = opt.detail {
-                answer_lines.push(Line::from(Span::styled(
-                    format!("        {detail}"),
-                    Style::default().fg(Color::Gray),
-                )));
-            }
-            if let Some(ref ctx) = opt.context {
-                for cline in render_markdown_with_width(ctx, app.show_raw_mermaid, Some(inner_w)) {
-                    answer_lines.push(cline);
-                }
-            }
-        }
     }
 
     if let Some(ref ans) = q.answer {
@@ -204,18 +189,22 @@ pub fn render_question_page(
 
     // 2. Answers container with options + always-present freeform answer input field
     if let Some(a_area) = answers_area {
+        let expand_hint = if any_details { " [e: expand]" } else { "" };
         let answers_title = match (q.multiple, app.zoomed && app.focus == Focus::Answers) {
-            (true, true) => " Answers (multi-select) [zoomed - z/Esc] ",
-            (true, false) => " Answers (multi-select) ",
-            (false, true) => " Answers [zoomed - z/Esc] ",
-            (false, false) => " Answers ",
+            (true, true) => format!(" Answers (multi-select){expand_hint} [zoomed - z/Esc] "),
+            (true, false) => format!(" Answers (multi-select){expand_hint} "),
+            (false, true) => format!(" Answers{expand_hint} [zoomed - z/Esc] "),
+            (false, false) => format!(" Answers{expand_hint} "),
         };
-        let answers_border =
-            if app.focus == Focus::Answers && !app.is_composing() && !app.discussion_open {
-                Color::Cyan
-            } else {
-                Color::DarkGray
-            };
+        let answers_border = if app.focus == Focus::Answers
+            && !app.is_composing()
+            && !app.discussion_open
+            && !app.answers_modal_open
+        {
+            Color::Cyan
+        } else {
+            Color::DarkGray
+        };
         let answers_block = Block::default()
             .title(answers_title)
             .borders(Borders::ALL)
@@ -251,8 +240,9 @@ pub fn render_question_page(
             answer_lines,
         );
 
-        let composing_answer =
-            !app.discussion_open && matches!(app.mode, InputMode::Compose(ComposeTarget::Answer));
+        let composing_answer = !app.discussion_open
+            && !app.answers_modal_open
+            && matches!(app.mode, InputMode::Compose(ComposeTarget::Answer));
         render_composer(
             frame,
             freeform_area,
@@ -262,6 +252,214 @@ pub fn render_question_page(
             composing_answer,
         );
     }
+}
+
+/// Renders the floating Expanded Answers modal (opened on `e`, closed on `Esc`/`e`).
+/// Unwraps every answer option with the answer as a bold heading and its detail/context
+/// rendered as paragraphs below, while allowing direct selection or freeform input.
+pub fn render_answers_modal(
+    frame: &mut Frame,
+    full: Rect,
+    app: &mut App,
+    board: &QuestionBoard,
+    code: &str,
+) {
+    app.layout.answers_modal_area = None;
+    app.layout.answers_modal_option_rows.clear();
+    app.layout.answers_modal_composer_area = None;
+
+    let Ok(q) = board.get(code) else {
+        return;
+    };
+
+    let win = centered_rect(82, 82, full);
+    app.layout.answers_modal_area = Some(win);
+    frame.render_widget(Clear, win);
+
+    let mode_tag = if q.multiple { " (multi-select)" } else { "" };
+    let title = format!(
+        " Answers — {}{mode_tag}  [Space/Enter select • n freeform • Esc close] ",
+        q.code
+    );
+    let block = Block::default()
+        .title(Line::from(Span::styled(
+            title,
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        )))
+        .borders(Borders::ALL)
+        .padding(Padding::new(2, 2, 1, 0))
+        .border_style(Style::default().fg(Color::Cyan));
+    let inner = block.inner(win);
+    frame.render_widget(block, win);
+
+    let ans_key = app.answer_draft_key();
+    let input_h = app.composer_height_for(&ans_key);
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(3), Constraint::Length(input_h)])
+        .split(inner);
+
+    let opts_area = chunks[0];
+    let freeform_area = chunks[1];
+    app.layout.answers_modal_composer_area = Some(freeform_area);
+
+    let line_w = opts_area.width.max(1) as usize;
+    let md_width = Some(opts_area.width.saturating_sub(1).max(1) as usize);
+    let selected_indices = app.effective_selected(q);
+    let composing_answer = matches!(app.mode, InputMode::Compose(ComposeTarget::Answer));
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut heading_visual_rows: Vec<(usize, usize)> = Vec::new();
+    let mut visual_row: usize = 0;
+
+    let push_line =
+        |lines: &mut Vec<Line<'static>>, visual_row: &mut usize, line: Line<'static>| {
+            *visual_row += wrapped_line_rows(&line, line_w);
+            lines.push(line);
+        };
+
+    for (idx, opt) in q.options.iter().enumerate() {
+        let letter = char::from(b'A' + (idx as u8));
+        let selected = selected_indices.contains(&idx);
+        let excluded = app.excluded_by(q, idx);
+        let marker = if q.multiple {
+            if selected {
+                "[x]"
+            } else {
+                "[ ]"
+            }
+        } else if selected {
+            "(•)"
+        } else {
+            "( )"
+        };
+        let excl_note = excluded
+            .map(|c| format!(" (excluded by {c})"))
+            .unwrap_or_default();
+        let is_focused = !composing_answer && app.focused_option == idx;
+        let cursor = if is_focused { "▸" } else { " " };
+
+        let heading_style = if excluded.is_some() {
+            Style::default()
+                .fg(Color::DarkGray)
+                .add_modifier(Modifier::BOLD)
+        } else if is_focused {
+            Style::default()
+                .fg(if selected { Color::Green } else { Color::Cyan })
+                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+        } else if selected {
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+        } else {
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+        };
+
+        heading_visual_rows.push((visual_row, idx));
+        push_line(
+            &mut lines,
+            &mut visual_row,
+            Line::from(Span::styled(
+                format!("{cursor} {marker} {letter}. {}{excl_note}", opt.label),
+                heading_style,
+            )),
+        );
+
+        let mut had_body = false;
+        if let Some(ref detail) = opt.detail {
+            for dline in render_markdown_with_width(detail, app.show_raw_mermaid, md_width) {
+                push_line(&mut lines, &mut visual_row, dline);
+            }
+            had_body = true;
+        }
+        if let Some(ref ctx) = opt.context {
+            if had_body {
+                push_line(&mut lines, &mut visual_row, Line::from(""));
+            }
+            for cline in render_markdown_with_width(ctx, app.show_raw_mermaid, md_width) {
+                push_line(&mut lines, &mut visual_row, cline);
+            }
+        }
+
+        // Blank paragraph separator between answer headings
+        push_line(&mut lines, &mut visual_row, Line::from(""));
+    }
+
+    if let Some(ref ans) = q.answer {
+        if selected_indices.is_empty() {
+            push_line(
+                &mut lines,
+                &mut visual_row,
+                Line::from(Span::styled(
+                    format!("Your answer: {ans}"),
+                    Style::default()
+                        .fg(Color::Green)
+                        .add_modifier(Modifier::BOLD),
+                )),
+            );
+        }
+    }
+    if let Some(ref notes) = q.notes {
+        push_line(
+            &mut lines,
+            &mut visual_row,
+            Line::from(Span::styled(
+                format!("Notes: {notes}"),
+                Style::default().fg(Color::Gray),
+            )),
+        );
+    }
+
+    // Auto-scroll to keep the focused option heading in view when moving with ↑/↓/j/k.
+    if app.answers_modal_follow_focus {
+        if let Some(&(target_row, _)) = heading_visual_rows
+            .iter()
+            .find(|&&(_, idx)| idx == app.focused_option)
+        {
+            let target = target_row as u16;
+            let view_h = opts_area.height;
+            if target < app.answers_modal_scroll {
+                app.answers_modal_scroll = target;
+            } else if target >= app.answers_modal_scroll.saturating_add(view_h) {
+                app.answers_modal_scroll = target.saturating_sub(view_h.saturating_sub(1));
+            }
+        }
+        app.answers_modal_follow_focus = false;
+    }
+
+    render_scrollable_lines(
+        frame,
+        opts_area,
+        &mut app.answers_modal_scroll,
+        &mut app.answers_modal_scroll_max,
+        lines,
+    );
+
+    let scroll = app.answers_modal_scroll as usize;
+    for (vrow, opt_idx) in heading_visual_rows {
+        if vrow >= scroll {
+            let rel_y = (vrow - scroll) as u16;
+            if rel_y < opts_area.height {
+                app.layout.answers_modal_option_rows.push((
+                    Rect::new(opts_area.x, opts_area.y + rel_y, opts_area.width, 1),
+                    opt_idx,
+                ));
+            }
+        }
+    }
+
+    render_composer(
+        frame,
+        freeform_area,
+        app,
+        &ans_key,
+        "Freeform answer / notes (n to type • Enter submit • Shift+Enter newline)",
+        composing_answer,
+    );
 }
 
 /// Builds the styled breadcrumb `Line` for the Question container border title and records

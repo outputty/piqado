@@ -34,12 +34,12 @@ fn sample_records() -> Vec<BoardRecord> {
             QuestionOption {
                 label: "CSV".into(),
                 detail: Some("Plain text".into()),
-                context: None,
+                context: Some("Best for spreadsheets and simple UNIX pipelines.".into()),
             },
             QuestionOption {
                 label: "Parquet".into(),
                 detail: Some("Columnar".into()),
-                context: None,
+                context: Some("Compact binary format for analytics.".into()),
             },
             QuestionOption {
                 label: "JSON".into(),
@@ -221,4 +221,96 @@ fn renders_sidebar_question_section_summary_and_narrow_autocollapse() {
     term.draw(|f| render(f, &mut app)).unwrap();
     let txt_sum_disc = buffer_text(&term);
     assert!(txt_sum_disc.contains("Keep CSV fast"));
+}
+
+#[test]
+fn expanded_answers_modal_unwraps_details_and_supports_selection_and_freeform() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use piqado::tui::app::TuiAction;
+
+    let mut app = App::new(sample_records());
+    app.active_page = ActivePage::Question("Q1".into());
+    let mut term = Terminal::new(TestBackend::new(120, 35)).unwrap();
+    term.draw(|f| render(f, &mut app)).unwrap();
+
+    // Initially closed
+    assert!(!app.answers_modal_open);
+    assert!(app.layout.answers_modal_area.is_none());
+
+    // Pressing `e` opens the Expanded Answers modal with dimmed backdrop and unwrapped paragraphs
+    app.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
+    assert!(app.answers_modal_open);
+    term.draw(|f| render(f, &mut app)).unwrap();
+    let txt = buffer_text(&term);
+    assert!(app.layout.answers_modal_area.is_some());
+    assert!(txt.contains("Answers — Q1"));
+    assert!(txt.contains("A. CSV"));
+    assert!(txt.contains("Plain text"));
+    assert!(txt.contains("Best for spreadsheets and simple UNIX pipelines."));
+    assert!(txt.contains("B. Parquet"));
+    assert!(txt.contains("Columnar"));
+    assert!(txt.contains("Compact binary format for analytics."));
+    assert!(txt.contains("C. JSON"));
+    assert!(txt.contains("Freeform answer"));
+    assert!(term.backend().buffer()[(0, 0)]
+        .modifier
+        .contains(ratatui::style::Modifier::DIM));
+
+    // Selecting option A inside the modal via Space persists answer
+    let act = app
+        .handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE))
+        .expect("Space in answers modal should toggle and emit Answer");
+    assert_eq!(app.selected_for("Q1"), &[0]);
+    assert!(matches!(act, TuiAction::Answer { ref answer, .. } if answer == "A. CSV"));
+
+    // Clicking option C heading inside the modal selects C as well (multi-select)
+    term.draw(|f| render(f, &mut app)).unwrap();
+    let opt_c_rect = app
+        .layout
+        .answers_modal_option_rows
+        .iter()
+        .find(|&&(_, idx)| idx == 2)
+        .expect("option C heading row should be clickable")
+        .0;
+    let click_act = app
+        .handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: opt_c_rect.x + 2,
+            row: opt_c_rect.y,
+            modifiers: KeyModifiers::NONE,
+        })
+        .expect("clicking option heading in modal should toggle option");
+    assert_eq!(app.selected_for("Q1"), &[0, 2]);
+    assert!(matches!(click_act, TuiAction::Answer { .. }));
+
+    // Pressing `n` enters freeform input inside the modal; Enter submits and returns to modal browse
+    app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+    assert!(app.is_composing());
+    for ch in "use gzip".chars() {
+        app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    let freeform_act = app
+        .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+        .expect("Enter in modal freeform composer should submit");
+    assert!(app.answers_modal_open);
+    assert!(!app.is_composing());
+    match freeform_act {
+        TuiAction::Answer { notes, .. } => assert_eq!(notes.as_deref(), Some("use gzip")),
+        other => panic!("expected Answer with notes, got {other:?}"),
+    }
+
+    // Pressing Esc closes the modal
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(!app.answers_modal_open);
+
+    // Re-open and click outside the modal to close it
+    app.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
+    term.draw(|f| render(f, &mut app)).unwrap();
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 0,
+        row: 0,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(!app.answers_modal_open);
 }
