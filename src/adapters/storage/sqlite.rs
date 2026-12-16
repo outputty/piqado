@@ -10,10 +10,13 @@ use diesel_migrations::MigrationHarness;
 
 use crate::domain::question::{Question, Section, Summary};
 use crate::domain::{
-    DomainError, Project, Session, SessionStatus, Task, TaskCheckpoint, TaskSnapshot, TaskStatus,
+    DomainError, ExternalLink, Project, Session, SessionStatus, SyncCursor, SyncState, Task,
+    TaskCheckpoint, TaskSnapshot, TaskStatus, TodoItem, TodoKind, TodoStatus,
 };
 use crate::ports::Storage;
-use crate::schema::{v2_projects, v2_sessions, v2_task_checkpoints, v2_tasks};
+use crate::schema::{
+    v2_projects, v2_sessions, v2_sync_cursors, v2_task_checkpoints, v2_tasks, v2_todos,
+};
 use crate::store::MIGRATIONS;
 
 #[derive(Queryable, Selectable, Insertable)]
@@ -81,6 +84,124 @@ struct NewCheckpointRow<'a> {
     summary: &'a str,
     created_at: &'a str,
     snapshot_json: Option<String>,
+}
+
+#[derive(Queryable, Selectable, Insertable)]
+#[diesel(table_name = v2_todos)]
+#[diesel(check_for_backend(diesel::sqlite::Sqlite))]
+struct TodoRow {
+    id: String,
+    project_id: String,
+    task_id: String,
+    parent_id: Option<String>,
+    kind: String,
+    subject: String,
+    status: String,
+    plan: Option<String>,
+    summary: Option<String>,
+    code_example: Option<String>,
+    blocked_by_json: String,
+    blocked_reason: Option<String>,
+    pr_url: Option<String>,
+    external_provider: Option<String>,
+    external_id: Option<String>,
+    external_url: Option<String>,
+    external_etag: Option<String>,
+    sync_state: String,
+    last_synced_at: Option<String>,
+    created_at: String,
+    updated_at: String,
+}
+
+#[derive(Queryable, Selectable, Insertable)]
+#[diesel(table_name = v2_sync_cursors)]
+#[diesel(check_for_backend(diesel::sqlite::Sqlite))]
+struct SyncCursorRow {
+    project_id: String,
+    provider: String,
+    cursor: Option<String>,
+    updated_at: String,
+}
+
+fn todo_from_row(row: TodoRow) -> Result<TodoItem, DomainError> {
+    let blocked_by: Vec<String> = serde_json::from_str(&row.blocked_by_json)
+        .map_err(|e| DomainError::Storage(format!("parse todo blocked_by: {e}")))?;
+    let external = match (row.external_provider, row.external_id) {
+        (Some(provider), Some(external_id)) => Some(ExternalLink {
+            provider,
+            external_id,
+            external_url: row.external_url,
+            etag: row.external_etag,
+            sync_state: SyncState::parse(&row.sync_state)?,
+            last_synced_at: row.last_synced_at,
+        }),
+        _ => None,
+    };
+    Ok(TodoItem {
+        id: row.id,
+        project_id: row.project_id,
+        task_id: row.task_id,
+        parent_id: row.parent_id,
+        kind: TodoKind::parse(&row.kind)?,
+        subject: row.subject,
+        status: TodoStatus::parse(&row.status)?,
+        plan: row.plan,
+        summary: row.summary,
+        code_example: row.code_example,
+        blocked_by,
+        blocked_reason: row.blocked_reason,
+        pr_url: row.pr_url,
+        external,
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+    })
+}
+
+fn todo_to_row(todo: &TodoItem) -> Result<TodoRow, DomainError> {
+    let blocked_by_json = serde_json::to_string(&todo.blocked_by)
+        .map_err(|e| DomainError::Storage(format!("serialize todo blocked_by: {e}")))?;
+    let (external_provider, external_id, external_url, external_etag, sync_state, last_synced_at) =
+        match &todo.external {
+            Some(ext) => (
+                Some(ext.provider.clone()),
+                Some(ext.external_id.clone()),
+                ext.external_url.clone(),
+                ext.etag.clone(),
+                ext.sync_state.as_str().to_string(),
+                ext.last_synced_at.clone(),
+            ),
+            None => (
+                None,
+                None,
+                None,
+                None,
+                SyncState::LocalOnly.as_str().to_string(),
+                None,
+            ),
+        };
+    Ok(TodoRow {
+        id: todo.id.clone(),
+        project_id: todo.project_id.clone(),
+        task_id: todo.task_id.clone(),
+        parent_id: todo.parent_id.clone(),
+        kind: todo.kind.as_str().to_string(),
+        subject: todo.subject.clone(),
+        status: todo.status.as_str().to_string(),
+        plan: todo.plan.clone(),
+        summary: todo.summary.clone(),
+        code_example: todo.code_example.clone(),
+        blocked_by_json,
+        blocked_reason: todo.blocked_reason.clone(),
+        pr_url: todo.pr_url.clone(),
+        external_provider,
+        external_id,
+        external_url,
+        external_etag,
+        sync_state,
+        last_synced_at,
+        created_at: todo.created_at.clone(),
+        updated_at: todo.updated_at.clone(),
+    })
 }
 
 /// Diesel SQLite (WAL mode) implementation of `ports::Storage`.
@@ -461,5 +582,159 @@ impl Storage for SqliteStore {
     fn list_checkpoints(&self, task_id: &str) -> Result<Vec<TaskCheckpoint>, DomainError> {
         let mut conn = self.lock_conn()?;
         load_checkpoints_on(&mut conn, task_id)
+    }
+
+    fn upsert_todo(&self, todo: TodoItem) -> Result<TodoItem, DomainError> {
+        let mut conn = self.lock_conn()?;
+        let project_exists = v2_projects::table
+            .filter(v2_projects::id.eq(&todo.project_id))
+            .select(v2_projects::id)
+            .first::<String>(&mut *conn)
+            .optional()
+            .map_err(|e| DomainError::Storage(format!("check project: {e}")))?;
+        if project_exists.is_none() {
+            return Err(DomainError::NotFound {
+                entity: "project",
+                id: todo.project_id,
+            });
+        }
+        let task_exists = v2_tasks::table
+            .filter(v2_tasks::id.eq(&todo.task_id))
+            .select(v2_tasks::id)
+            .first::<String>(&mut *conn)
+            .optional()
+            .map_err(|e| DomainError::Storage(format!("check task: {e}")))?;
+        if task_exists.is_none() {
+            return Err(DomainError::NotFound {
+                entity: "task",
+                id: todo.task_id,
+            });
+        }
+
+        let row = todo_to_row(&todo)?;
+        diesel::insert_into(v2_todos::table)
+            .values(&row)
+            .on_conflict(v2_todos::id)
+            .do_update()
+            .set((
+                v2_todos::parent_id.eq(&row.parent_id),
+                v2_todos::kind.eq(&row.kind),
+                v2_todos::subject.eq(&row.subject),
+                v2_todos::status.eq(&row.status),
+                v2_todos::plan.eq(&row.plan),
+                v2_todos::summary.eq(&row.summary),
+                v2_todos::code_example.eq(&row.code_example),
+                v2_todos::blocked_by_json.eq(&row.blocked_by_json),
+                v2_todos::blocked_reason.eq(&row.blocked_reason),
+                v2_todos::pr_url.eq(&row.pr_url),
+                v2_todos::external_provider.eq(&row.external_provider),
+                v2_todos::external_id.eq(&row.external_id),
+                v2_todos::external_url.eq(&row.external_url),
+                v2_todos::external_etag.eq(&row.external_etag),
+                v2_todos::sync_state.eq(&row.sync_state),
+                v2_todos::last_synced_at.eq(&row.last_synced_at),
+                v2_todos::updated_at.eq(&row.updated_at),
+            ))
+            .execute(&mut *conn)
+            .map_err(|e| DomainError::Storage(format!("upsert todo: {e}")))?;
+        Ok(todo)
+    }
+
+    fn get_todo(&self, todo_id: &str) -> Result<Option<TodoItem>, DomainError> {
+        let mut conn = self.lock_conn()?;
+        let row = v2_todos::table
+            .filter(v2_todos::id.eq(todo_id))
+            .select(TodoRow::as_select())
+            .first::<TodoRow>(&mut *conn)
+            .optional()
+            .map_err(|e| DomainError::Storage(format!("get todo: {e}")))?;
+        row.map(todo_from_row).transpose()
+    }
+
+    fn delete_todo(&self, todo_id: &str) -> Result<bool, DomainError> {
+        let mut conn = self.lock_conn()?;
+        let deleted = diesel::delete(v2_todos::table.filter(v2_todos::id.eq(todo_id)))
+            .execute(&mut *conn)
+            .map_err(|e| DomainError::Storage(format!("delete todo: {e}")))?;
+        Ok(deleted > 0)
+    }
+
+    fn list_todos_by_task(&self, task_id: &str) -> Result<Vec<TodoItem>, DomainError> {
+        let mut conn = self.lock_conn()?;
+        let rows = v2_todos::table
+            .filter(v2_todos::task_id.eq(task_id))
+            .order((v2_todos::created_at.asc(), v2_todos::id.asc()))
+            .select(TodoRow::as_select())
+            .load::<TodoRow>(&mut *conn)
+            .map_err(|e| DomainError::Storage(format!("list todos by task: {e}")))?;
+        rows.into_iter().map(todo_from_row).collect()
+    }
+
+    fn list_todos_by_project(&self, project_id: &str) -> Result<Vec<TodoItem>, DomainError> {
+        let mut conn = self.lock_conn()?;
+        let rows = v2_todos::table
+            .filter(v2_todos::project_id.eq(project_id))
+            .order((v2_todos::created_at.asc(), v2_todos::id.asc()))
+            .select(TodoRow::as_select())
+            .load::<TodoRow>(&mut *conn)
+            .map_err(|e| DomainError::Storage(format!("list todos by project: {e}")))?;
+        rows.into_iter().map(todo_from_row).collect()
+    }
+
+    fn get_sync_cursor(
+        &self,
+        project_id: &str,
+        provider: &str,
+    ) -> Result<Option<SyncCursor>, DomainError> {
+        let mut conn = self.lock_conn()?;
+        let row = v2_sync_cursors::table
+            .filter(
+                v2_sync_cursors::project_id
+                    .eq(project_id)
+                    .and(v2_sync_cursors::provider.eq(provider)),
+            )
+            .select(SyncCursorRow::as_select())
+            .first::<SyncCursorRow>(&mut *conn)
+            .optional()
+            .map_err(|e| DomainError::Storage(format!("get sync cursor: {e}")))?;
+        Ok(row.map(|r| SyncCursor {
+            project_id: r.project_id,
+            provider: r.provider,
+            cursor: r.cursor,
+            updated_at: r.updated_at,
+        }))
+    }
+
+    fn upsert_sync_cursor(&self, cursor: SyncCursor) -> Result<SyncCursor, DomainError> {
+        let mut conn = self.lock_conn()?;
+        let project_exists = v2_projects::table
+            .filter(v2_projects::id.eq(&cursor.project_id))
+            .select(v2_projects::id)
+            .first::<String>(&mut *conn)
+            .optional()
+            .map_err(|e| DomainError::Storage(format!("check project: {e}")))?;
+        if project_exists.is_none() {
+            return Err(DomainError::NotFound {
+                entity: "project",
+                id: cursor.project_id,
+            });
+        }
+        let row = SyncCursorRow {
+            project_id: cursor.project_id.clone(),
+            provider: cursor.provider.clone(),
+            cursor: cursor.cursor.clone(),
+            updated_at: cursor.updated_at.clone(),
+        };
+        diesel::insert_into(v2_sync_cursors::table)
+            .values(&row)
+            .on_conflict((v2_sync_cursors::project_id, v2_sync_cursors::provider))
+            .do_update()
+            .set((
+                v2_sync_cursors::cursor.eq(&row.cursor),
+                v2_sync_cursors::updated_at.eq(&row.updated_at),
+            ))
+            .execute(&mut *conn)
+            .map_err(|e| DomainError::Storage(format!("upsert sync cursor: {e}")))?;
+        Ok(cursor)
     }
 }

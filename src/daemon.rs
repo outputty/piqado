@@ -126,6 +126,26 @@ pub struct DaemonState {
 }
 
 impl DaemonState {
+    pub fn in_process(data_dir: PathBuf) -> Result<Self, DaemonError> {
+        let store = BoardStore::new(Some(data_dir))?;
+        let (events, _) = broadcast::channel(128);
+        let (v2_services, v2_bus) = init_v2_services(&store);
+        Ok(Self {
+            store,
+            token: "in-process".to_string(),
+            addr: "127.0.0.1:0".to_string(),
+            port: 0,
+            v2_services,
+            v2_bus,
+            mcp_tasks: crate::mcp::McpTaskTracker::default(),
+            lock: Arc::new(Mutex::new(())),
+            events,
+            pending_context: Arc::new(Mutex::new(HashMap::new())),
+            sampling_peers: Arc::new(Mutex::new(HashMap::new())),
+            discussion_workers: Arc::new(Mutex::new(HashMap::new())),
+        })
+    }
+
     pub async fn rpc(
         &self,
         method: &str,

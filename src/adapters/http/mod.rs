@@ -17,7 +17,8 @@ use tokio::sync::broadcast;
 use crate::adapters::events::BroadcastEventBus;
 use crate::domain::question::{AnswerBy, AskInput, TicketSummary};
 use crate::domain::{
-    DomainError, EventEnvelope, EventScope, ReplayResult, TaskStatus, UpsertProjectInput,
+    CreateTodoInput, DomainError, EventEnvelope, EventScope, ReplayResult, SyncError, TaskStatus,
+    TodoFilter, UpdateTodoInput, UpsertProjectInput,
 };
 use crate::ports::EventBus;
 use crate::services::ServiceRegistry;
@@ -274,13 +275,13 @@ async fn rpc(
     if let Err(status) = check_auth(&headers, state.bearer_token.as_deref()) {
         return status.into_response();
     }
-    match dispatch(&state.services, &req.method, req.params) {
+    match dispatch(&state.services, &req.method, req.params).await {
         Ok(val) => ok_json(val),
         Err(err) => domain_error_response(err),
     }
 }
 
-pub fn dispatch(
+pub async fn dispatch(
     services: &ServiceRegistry,
     method: &str,
     params: Value,
@@ -427,9 +428,11 @@ pub fn dispatch(
             let p: P = parse_params(params)?;
             let last_seq = services.events.latest_seq();
             let task = services.tasks.get(&p.task_id)?;
+            let todos = services.todos.list_by_task(&p.task_id, TodoFilter::All)?;
             Ok(json!({
                 "last_seq": last_seq,
                 "task": task,
+                "todos": todos,
             }))
         }
         "task.list" => {
@@ -544,6 +547,101 @@ pub fn dispatch(
             let p: P = parse_params(params)?;
             let questions = services.questions.list(&p.task_id)?;
             to_json(questions)
+        }
+
+        // --- Todos ---
+        "todo.create" => {
+            let input: CreateTodoInput = parse_params(params)?;
+            let todo = services.todos.create(input)?;
+            to_json(todo)
+        }
+        "todo.get" => {
+            #[derive(Deserialize)]
+            struct P {
+                todo_id: String,
+            }
+            let p: P = parse_params(params)?;
+            let todo = services.todos.get(&p.todo_id)?;
+            to_json(todo)
+        }
+        "todo.list" => {
+            #[derive(Deserialize)]
+            struct P {
+                #[serde(default)]
+                task_id: Option<String>,
+                #[serde(default)]
+                project_id: Option<String>,
+                #[serde(default)]
+                filter: TodoFilter,
+            }
+            let p: P = parse_params(params)?;
+            let todos = match (p.task_id, p.project_id) {
+                (Some(tid), _) => services.todos.list_by_task(&tid, p.filter)?,
+                (None, Some(pid)) => services.todos.list_by_project(&pid, p.filter)?,
+                (None, None) => {
+                    return Err(DomainError::Validation(
+                        "todo.list requires either task_id or project_id".to_string(),
+                    ));
+                }
+            };
+            to_json(todos)
+        }
+        "todo.update" => {
+            #[derive(Deserialize)]
+            struct P {
+                todo_id: String,
+                #[serde(flatten)]
+                input: UpdateTodoInput,
+            }
+            let p: P = parse_params(params)?;
+            let todo = services.todos.update(&p.todo_id, p.input)?;
+            to_json(todo)
+        }
+        "todo.delete" => {
+            #[derive(Deserialize)]
+            struct P {
+                todo_id: String,
+            }
+            let p: P = parse_params(params)?;
+            let deleted = services.todos.delete(&p.todo_id)?;
+            Ok(json!({ "deleted": deleted, "todo_id": p.todo_id }))
+        }
+
+        // --- Sync ---
+        "sync.providers" => {
+            let providers = services.sync.list_providers()?;
+            Ok(json!({ "providers": providers }))
+        }
+        "sync.run" => {
+            #[derive(Deserialize)]
+            struct P {
+                project_id: String,
+                provider: String,
+                #[serde(default)]
+                default_task_id: Option<String>,
+            }
+            let p: P = parse_params(params)?;
+            let report = services
+                .sync
+                .run_sync(
+                    &p.project_id,
+                    &p.provider,
+                    p.default_task_id.as_deref(),
+                    |_, _, _| {},
+                )
+                .await
+                .map_err(|e| match e {
+                    SyncError::Domain(d) => d,
+                    SyncError::ProviderNotFound(name) => DomainError::NotFound {
+                        entity: "sync_provider",
+                        id: name,
+                    },
+                    SyncError::Conflict { external_id, .. } => {
+                        DomainError::Conflict(format!("sync conflict on '{external_id}'"))
+                    }
+                    SyncError::Provider(msg) => DomainError::Storage(msg),
+                })?;
+            to_json(report)
         }
 
         other => Err(DomainError::Validation(format!(

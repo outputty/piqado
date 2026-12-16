@@ -101,10 +101,13 @@ pub async fn read_resource(
             let task = backend
                 .v2_rpc("task.get", serde_json::json!({ "task_id": task_id }))
                 .await?;
+            let todos = backend
+                .v2_rpc("todo.list", serde_json::json!({ "task_id": task_id }))
+                .await?;
             let text = serde_json::to_string_pretty(&serde_json::json!({
                 "task_id": task_id,
                 "task": task,
-                "todos": [],
+                "todos": todos,
             }))
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
             return Ok(ReadResourceResponse::Complete(ReadResourceResult::new(

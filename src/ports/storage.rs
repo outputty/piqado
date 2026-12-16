@@ -1,4 +1,4 @@
-use crate::domain::{DomainError, Project, Session, Task, TaskCheckpoint};
+use crate::domain::{DomainError, Project, Session, SyncCursor, Task, TaskCheckpoint, TodoItem};
 
 /// Backend-agnostic persistence port.
 ///
@@ -38,4 +38,26 @@ pub trait Storage: Send + Sync {
     ) -> Result<TaskCheckpoint, DomainError>;
 
     fn list_checkpoints(&self, task_id: &str) -> Result<Vec<TaskCheckpoint>, DomainError>;
+
+    // --- Todos ---
+
+    fn upsert_todo(&self, todo: TodoItem) -> Result<TodoItem, DomainError>;
+
+    fn get_todo(&self, todo_id: &str) -> Result<Option<TodoItem>, DomainError>;
+
+    fn delete_todo(&self, todo_id: &str) -> Result<bool, DomainError>;
+
+    fn list_todos_by_task(&self, task_id: &str) -> Result<Vec<TodoItem>, DomainError>;
+
+    fn list_todos_by_project(&self, project_id: &str) -> Result<Vec<TodoItem>, DomainError>;
+
+    // --- Sync Cursors ---
+
+    fn get_sync_cursor(
+        &self,
+        project_id: &str,
+        provider: &str,
+    ) -> Result<Option<SyncCursor>, DomainError>;
+
+    fn upsert_sync_cursor(&self, cursor: SyncCursor) -> Result<SyncCursor, DomainError>;
 }

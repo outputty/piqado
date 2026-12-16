@@ -8,6 +8,7 @@ repository = "https://github.com/outputty/piqado"
 homepage = "https://github.com/outputty/piqado#readme"
 
 [dependencies]
+async-trait = "0.1"
 axum = "0.8"
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde", "clock"] }

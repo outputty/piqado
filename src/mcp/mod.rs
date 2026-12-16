@@ -66,6 +66,7 @@ impl BoardBackend {
                     McpError::internal_error("v2 services not initialized on daemon", None)
                 })?;
                 crate::adapters::http::dispatch(services, method, params)
+                    .await
                     .map_err(|e| McpError::invalid_params(e.to_string(), None))
             }
             BoardBackend::Remote(client) => {
@@ -97,6 +98,13 @@ impl BoardBackend {
     pub fn subscribe_v2_events(&self) -> Option<tokio::sync::broadcast::Receiver<EventEnvelope>> {
         match self {
             BoardBackend::InProcess(state) => state.v2_bus.as_ref().map(|bus| bus.subscribe()),
+            BoardBackend::Remote(_) => None,
+        }
+    }
+
+    pub fn v2_services(&self) -> Option<&crate::services::ServiceRegistry> {
+        match self {
+            BoardBackend::InProcess(state) => state.v2_services.as_ref(),
             BoardBackend::Remote(_) => None,
         }
     }
@@ -240,6 +248,18 @@ impl McpTaskTracker {
             );
         }
         cancel
+    }
+
+    pub fn update_message(&self, task_id: &str, message: impl Into<String>) {
+        if let Ok(mut map) = self.inner.lock() {
+            if let Some(entry) = map.get_mut(task_id) {
+                if entry.detailed.status() != McpTaskStatus::Working {
+                    return;
+                }
+                entry.detailed.task.last_updated_at = Utc::now().to_rfc3339();
+                entry.detailed.task.status_message = Some(message.into());
+            }
+        }
     }
 
     pub fn complete(&self, task_id: &str, result: JsonObject, message: impl Into<String>) {
