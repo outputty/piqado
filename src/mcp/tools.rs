@@ -1,0 +1,445 @@
+use rmcp::handler::server::wrapper::Parameters;
+use rmcp::model::CallToolResult;
+use rmcp::service::RequestContext;
+use rmcp::{tool, tool_router, ErrorData as McpError, RoleServer};
+use schemars::JsonSchema;
+use serde::Deserialize;
+
+use crate::board::{AnswerBy, AskInput, QuestionOption, Revision, TicketSummary, WaitsFor};
+use crate::mcp::PiqadoMcpServer;
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct OptionParam {
+    pub label: String,
+    #[serde(default)]
+    pub detail: Option<String>,
+    #[serde(default)]
+    pub context: Option<String>,
+}
+
+impl From<OptionParam> for QuestionOption {
+    fn from(o: OptionParam) -> Self {
+        Self {
+            label: o.label,
+            detail: o.detail,
+            context: o.context,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum WaitsForParam {
+    All(String),
+    Codes(Vec<String>),
+}
+
+impl TryFrom<WaitsForParam> for WaitsFor {
+    type Error = McpError;
+
+    fn try_from(val: WaitsForParam) -> Result<Self, Self::Error> {
+        match val {
+            WaitsForParam::All(s) if s == "all" => Ok(WaitsFor::All),
+            WaitsForParam::All(other) => Err(McpError::invalid_params(
+                format!("waitsFor string must be \"all\", got {other:?}"),
+                None,
+            )),
+            WaitsForParam::Codes(codes) => Ok(WaitsFor::Codes(codes)),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AskParams {
+    pub question: String,
+    #[serde(default)]
+    pub preamble: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub example: Option<String>,
+    #[serde(default)]
+    pub options: Option<Vec<OptionParam>>,
+    #[serde(default)]
+    pub parent: Option<String>,
+    #[serde(default)]
+    pub blocking: Option<bool>,
+    #[serde(default)]
+    pub section: Option<String>,
+    #[serde(default, rename = "waitsFor")]
+    pub waits_for: Option<WaitsForParam>,
+    #[serde(default)]
+    pub multiple: Option<bool>,
+    #[serde(default)]
+    pub exclusive: Option<Vec<Vec<String>>>,
+    #[serde(default)]
+    pub workspace: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ReopenQuestionParams {
+    pub code: String,
+    pub why: String,
+    #[serde(default)]
+    pub workspace: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AnswerQuestionParams {
+    pub code: String,
+    pub answer: String,
+    #[serde(default)]
+    pub notes: Option<String>,
+    #[serde(default)]
+    pub workspace: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DropQuestionParams {
+    pub code: String,
+    pub why: String,
+    #[serde(default)]
+    pub workspace: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ReviseQuestionParams {
+    pub code: String,
+    #[serde(default)]
+    pub question: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub example: Option<String>,
+    #[serde(default)]
+    pub options: Option<Vec<OptionParam>>,
+    #[serde(default)]
+    pub multiple: Option<bool>,
+    #[serde(default)]
+    pub exclusive: Option<Vec<Vec<String>>>,
+    #[serde(default)]
+    pub workspace: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ReviseSectionParams {
+    pub section: String,
+    pub preamble: String,
+    #[serde(default)]
+    pub workspace: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct TicketSummaryParam {
+    pub title: String,
+    #[serde(default)]
+    pub url: Option<String>,
+    pub problem: String,
+    pub solution: String,
+    #[serde(default, rename = "endState")]
+    pub end_state: Option<String>,
+    #[serde(default)]
+    pub architecture: Option<String>,
+    #[serde(default)]
+    pub before: Option<String>,
+    #[serde(default)]
+    pub after: Option<String>,
+    #[serde(default)]
+    pub language: Option<String>,
+}
+
+impl From<TicketSummaryParam> for TicketSummary {
+    fn from(t: TicketSummaryParam) -> Self {
+        Self {
+            title: t.title,
+            url: t.url,
+            problem: t.problem,
+            solution: t.solution,
+            end_state: t.end_state,
+            architecture: t.architecture,
+            before: t.before,
+            after: t.after,
+            language: t.language,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct WriteSummaryParams {
+    pub tickets: Vec<TicketSummaryParam>,
+    #[serde(default)]
+    pub after: Option<String>,
+    #[serde(default)]
+    pub workspace: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ListQuestionsParams {
+    #[serde(default)]
+    pub section: Option<String>,
+    #[serde(default)]
+    pub workspace: Option<String>,
+}
+
+#[tool_router(vis = "pub(crate)")]
+impl PiqadoMcpServer {
+    #[tool(description = "Ask the user a question on the workspace board. Returns the question code immediately when blocking is false, or waits for the final answer when blocking is true.")]
+    pub async fn ask(
+        &self,
+        Parameters(params): Parameters<AskParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let workspace_dir = self
+            .resolve_workspace(params.workspace.as_deref(), &context)
+            .await;
+        let blocking = params.blocking.unwrap_or(false);
+        let waits_for = params.waits_for.map(TryInto::try_into).transpose()?;
+        let input = AskInput {
+            question: params.question,
+            preamble: params.preamble,
+            description: params.description,
+            example: params.example,
+            options: params
+                .options
+                .unwrap_or_default()
+                .into_iter()
+                .map(Into::into)
+                .collect(),
+            parent: params.parent,
+            blocking,
+            section: params.section,
+            waits_for,
+            multiple: params.multiple.unwrap_or(false),
+            exclusive: params.exclusive.unwrap_or_default(),
+        };
+
+        let created = self
+            .backend
+            .rpc(
+                "board.ask",
+                serde_json::json!({
+                    "workspace_dir": workspace_dir,
+                    "input": input,
+                }),
+            )
+            .await?;
+
+        let code = created["code"]
+            .as_str()
+            .unwrap_or("Q1")
+            .to_string();
+
+        if !blocking {
+            return Ok(CallToolResult::success(vec![rmcp::model::ContentBlock::text(
+                format!(
+                    "{code} asked. Keep working; its answer arrives once it and its follow-ups are answered."
+                ),
+            )]));
+        }
+
+        let ready = self
+            .backend
+            .wait_for_tree_ready(&workspace_dir, &code)
+            .await?;
+        let primary = ready
+            .iter()
+            .find(|q| q.code == code)
+            .and_then(|q| q.answer.as_deref())
+            .unwrap_or("");
+        let summary = ready
+            .iter()
+            .map(|q| format!("{}: {}", q.code, q.answer.as_deref().unwrap_or("")))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        Ok(CallToolResult::success(vec![rmcp::model::ContentBlock::text(
+            format!("Final answer to {code}: {primary}\n{summary}"),
+        )]))
+    }
+
+    #[tool(description = "Reopen an answered question (and any dependents waiting on it) when an answer conflicts with a fact, principle, or code.")]
+    pub async fn reopen_question(
+        &self,
+        Parameters(params): Parameters<ReopenQuestionParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let workspace_dir = self
+            .resolve_workspace(params.workspace.as_deref(), &context)
+            .await;
+        let res = self
+            .backend
+            .rpc(
+                "board.reopen",
+                serde_json::json!({
+                    "workspace_dir": workspace_dir,
+                    "code": params.code,
+                    "why": params.why,
+                }),
+            )
+            .await?;
+        Ok(CallToolResult::success(vec![rmcp::model::ContentBlock::text(
+            serde_json::to_string_pretty(&res).unwrap_or_default(),
+        )]))
+    }
+
+    #[tool(description = "Record an answer to a question on behalf of the user (e.g., when answered in chat).")]
+    pub async fn answer_question(
+        &self,
+        Parameters(params): Parameters<AnswerQuestionParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let workspace_dir = self
+            .resolve_workspace(params.workspace.as_deref(), &context)
+            .await;
+        let res = self
+            .backend
+            .rpc(
+                "board.answer",
+                serde_json::json!({
+                    "workspace_dir": workspace_dir,
+                    "code": params.code,
+                    "answer": params.answer,
+                    "notes": params.notes,
+                    "by": AnswerBy::Session,
+                }),
+            )
+            .await?;
+        Ok(CallToolResult::success(vec![rmcp::model::ContentBlock::text(
+            serde_json::to_string_pretty(&res).unwrap_or_default(),
+        )]))
+    }
+
+    #[tool(description = "Drop an open question that is no longer needed so it does not hold back its tree.")]
+    pub async fn drop_question(
+        &self,
+        Parameters(params): Parameters<DropQuestionParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let workspace_dir = self
+            .resolve_workspace(params.workspace.as_deref(), &context)
+            .await;
+        let res = self
+            .backend
+            .rpc(
+                "board.drop",
+                serde_json::json!({
+                    "workspace_dir": workspace_dir,
+                    "code": params.code,
+                    "why": params.why,
+                }),
+            )
+            .await?;
+        Ok(CallToolResult::success(vec![rmcp::model::ContentBlock::text(
+            serde_json::to_string_pretty(&res).unwrap_or_default(),
+        )]))
+    }
+
+    #[tool(description = "Revise a question's wording, description, example, options, multiple, or exclusive groups.")]
+    pub async fn revise_question(
+        &self,
+        Parameters(params): Parameters<ReviseQuestionParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let workspace_dir = self
+            .resolve_workspace(params.workspace.as_deref(), &context)
+            .await;
+        let revision = Revision {
+            question: params.question,
+            description: params.description,
+            example: params.example,
+            options: params
+                .options
+                .map(|opts| opts.into_iter().map(Into::into).collect()),
+            multiple: params.multiple,
+            exclusive: params.exclusive,
+        };
+        let res = self
+            .backend
+            .rpc(
+                "board.revise_question",
+                serde_json::json!({
+                    "workspace_dir": workspace_dir,
+                    "code": params.code,
+                    "revision": revision,
+                }),
+            )
+            .await?;
+        Ok(CallToolResult::success(vec![rmcp::model::ContentBlock::text(
+            serde_json::to_string_pretty(&res).unwrap_or_default(),
+        )]))
+    }
+
+    #[tool(description = "Revise a section's preamble.")]
+    pub async fn revise_section(
+        &self,
+        Parameters(params): Parameters<ReviseSectionParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let workspace_dir = self
+            .resolve_workspace(params.workspace.as_deref(), &context)
+            .await;
+        let res = self
+            .backend
+            .rpc(
+                "board.revise_section",
+                serde_json::json!({
+                    "workspace_dir": workspace_dir,
+                    "section": params.section,
+                    "preamble": params.preamble,
+                }),
+            )
+            .await?;
+        Ok(CallToolResult::success(vec![rmcp::model::ContentBlock::text(
+            serde_json::to_string_pretty(&res).unwrap_or_default(),
+        )]))
+    }
+
+    #[tool(description = "Write or update the executive summary ticket cards for the workspace board.")]
+    pub async fn write_summary(
+        &self,
+        Parameters(params): Parameters<WriteSummaryParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let workspace_dir = self
+            .resolve_workspace(params.workspace.as_deref(), &context)
+            .await;
+        let tickets: Vec<TicketSummary> = params.tickets.into_iter().map(Into::into).collect();
+        let res = self
+            .backend
+            .rpc(
+                "board.write_summary",
+                serde_json::json!({
+                    "workspace_dir": workspace_dir,
+                    "tickets": tickets,
+                    "after": params.after,
+                }),
+            )
+            .await?;
+        Ok(CallToolResult::success(vec![rmcp::model::ContentBlock::text(
+            serde_json::to_string_pretty(&res).unwrap_or_default(),
+        )]))
+    }
+
+    #[tool(description = "List all questions on the workspace board, optionally filtered by section.")]
+    pub async fn list_questions(
+        &self,
+        Parameters(params): Parameters<ListQuestionsParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let workspace_dir = self
+            .resolve_workspace(params.workspace.as_deref(), &context)
+            .await;
+        let record = self.backend.get_record(&workspace_dir).await?;
+        let questions: Vec<_> = match params.section {
+            Some(ref sec) => record
+                .questions
+                .into_iter()
+                .filter(|q| q.section.as_deref() == Some(sec.as_str()))
+                .collect(),
+            None => record.questions,
+        };
+        Ok(CallToolResult::success(vec![rmcp::model::ContentBlock::text(
+            serde_json::to_string_pretty(&questions).unwrap_or_default(),
+        )]))
+    }
+}

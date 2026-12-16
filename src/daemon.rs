@@ -12,6 +12,8 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures::stream::{self, Stream};
+use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+use rmcp::transport::streamable_http_server::StreamableHttpService;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::net::TcpListener;
@@ -19,8 +21,13 @@ use tokio::sync::{broadcast, oneshot, Mutex};
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::StreamExt as _;
 
-use crate::board::{AnswerBy, AskInput, BoardError, TicketSummary};
-use crate::store::{default_data_dir, random_hex, write_json_atomic, BoardRecord, BoardStore, StoreError};
+use crate::board::{
+    AnswerBy, AskInput, BoardError, Question, QuestionStatus, Revision, TicketSummary,
+};
+use crate::mcp::PiqadoMcpServer;
+use crate::store::{
+    default_data_dir, random_hex, write_json_atomic, BoardRecord, BoardStore, StoreError,
+};
 
 pub const DEFAULT_PORT: u16 = 4190;
 
@@ -94,13 +101,28 @@ pub struct RpcResponse {
 }
 
 #[derive(Clone)]
-struct AppState {
-    store: BoardStore,
-    token: String,
-    addr: String,
-    port: u16,
+pub struct DaemonState {
+    pub store: BoardStore,
+    pub token: String,
+    pub addr: String,
+    pub port: u16,
     lock: Arc<Mutex<()>>,
     events: broadcast::Sender<DaemonEvent>,
+}
+
+impl DaemonState {
+    pub async fn rpc(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, DaemonError> {
+        let _guard = self.lock.lock().await;
+        dispatch_rpc(self, method, params)
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<DaemonEvent> {
+        self.events.subscribe()
+    }
 }
 
 pub fn token_path(data_dir: &Path) -> PathBuf {
@@ -143,11 +165,19 @@ fn set_owner_only_perms(_path: &Path) -> Result<(), std::io::Error> {
     Ok(())
 }
 
-fn build_router(state: AppState) -> Router {
+fn build_router(state: DaemonState) -> Router {
+    let mcp_state = state.clone();
+    let mcp_service = StreamableHttpService::new(
+        move || Ok(PiqadoMcpServer::in_process(mcp_state.clone())),
+        Arc::new(LocalSessionManager::default()),
+        Default::default(),
+    );
+
     Router::new()
         .route("/health", get(handle_health))
         .route("/events", get(handle_events))
         .route("/rpc", post(handle_rpc))
+        .nest_service("/mcp", mcp_service)
         .with_state(state)
 }
 
@@ -165,7 +195,7 @@ fn check_bearer(headers: &HeaderMap, expected: &str) -> Result<(), StatusCode> {
     Ok(())
 }
 
-async fn handle_health(State(state): State<AppState>) -> Result<Json<HealthResponse>, StatusCode> {
+async fn handle_health(State(state): State<DaemonState>) -> Result<Json<HealthResponse>, StatusCode> {
     let _guard = state.lock.lock().await;
     let boards = state
         .store
@@ -190,7 +220,7 @@ async fn handle_health(State(state): State<AppState>) -> Result<Json<HealthRespo
 }
 
 async fn handle_events(
-    State(state): State<AppState>,
+    State(state): State<DaemonState>,
     headers: HeaderMap,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, StatusCode> {
     check_bearer(&headers, &state.token)?;
@@ -217,7 +247,7 @@ async fn handle_events(
 }
 
 async fn handle_rpc(
-    State(state): State<AppState>,
+    State(state): State<DaemonState>,
     headers: HeaderMap,
     Json(req): Json<RpcRequest>,
 ) -> Result<Json<RpcResponse>, StatusCode> {
@@ -238,7 +268,7 @@ async fn handle_rpc(
 }
 
 fn dispatch_rpc(
-    state: &AppState,
+    state: &DaemonState,
     method: &str,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, DaemonError> {
@@ -286,7 +316,7 @@ fn dispatch_rpc(
             emit_board_updated(state, &record, "question_asked");
             Ok(serde_json::to_value(q)?)
         }
-        "board.finalize" => {
+        "board.finalize" | "board.answer" => {
             #[derive(Deserialize)]
             struct P {
                 workspace_dir: PathBuf,
@@ -300,11 +330,21 @@ fn dispatch_rpc(
             let p: P = serde_json::from_value(params)?;
             let mut record = state.store.load_or_create(&p.workspace_dir)?;
             let mut board = record.to_board();
-            board.finalize(&p.code, &p.answer, p.notes.as_deref(), p.by)?;
+            let was_final = board.get(&p.code)?.status == QuestionStatus::Final;
+            if was_final {
+                board.replace(&p.code, &p.answer, p.notes.as_deref(), p.by)?;
+            } else {
+                board.finalize(&p.code, &p.answer, p.notes.as_deref(), p.by)?;
+            }
+            let ready: Vec<Question> = board.ready_to_send(&p.code)?.into_iter().cloned().collect();
             let q = board.get(&p.code)?.clone();
             record.apply_board(&board);
             state.store.save(&record)?;
             emit_board_updated(state, &record, "question_finalized");
+            if !ready.is_empty() {
+                let root = board.root_of(&p.code)?;
+                emit_question_final(state, &record, &root, &ready);
+            }
             Ok(serde_json::to_value(q)?)
         }
         "board.reopen" => {
@@ -339,11 +379,50 @@ fn dispatch_rpc(
             let mut record = state.store.load_or_create(&p.workspace_dir)?;
             let mut board = record.to_board();
             board.drop_question(&p.code, &p.why)?;
+            let ready: Vec<Question> = board.ready_to_send(&p.code)?.into_iter().cloned().collect();
             let q = board.get(&p.code)?.clone();
             record.apply_board(&board);
             state.store.save(&record)?;
             emit_board_updated(state, &record, "question_dropped");
+            if !ready.is_empty() {
+                let root = board.root_of(&p.code)?;
+                emit_question_final(state, &record, &root, &ready);
+            }
             Ok(serde_json::to_value(q)?)
+        }
+        "board.revise_question" => {
+            #[derive(Deserialize)]
+            struct P {
+                workspace_dir: PathBuf,
+                code: String,
+                revision: Revision,
+            }
+            let p: P = serde_json::from_value(params)?;
+            let mut record = state.store.load_or_create(&p.workspace_dir)?;
+            let mut board = record.to_board();
+            board.revise(&p.code, p.revision)?;
+            let q = board.get(&p.code)?.clone();
+            record.apply_board(&board);
+            state.store.save(&record)?;
+            emit_board_updated(state, &record, "question_revised");
+            Ok(serde_json::to_value(q)?)
+        }
+        "board.revise_section" => {
+            #[derive(Deserialize)]
+            struct P {
+                workspace_dir: PathBuf,
+                section: String,
+                preamble: String,
+            }
+            let p: P = serde_json::from_value(params)?;
+            let mut record = state.store.load_or_create(&p.workspace_dir)?;
+            let mut board = record.to_board();
+            board.revise_preamble(&p.section, p.preamble)?;
+            let sec = board.section_of(&p.section)?;
+            record.apply_board(&board);
+            state.store.save(&record)?;
+            emit_board_updated(state, &record, "section_revised");
+            Ok(serde_json::to_value(sec)?)
         }
         "board.write_summary" => {
             #[derive(Deserialize)]
@@ -367,12 +446,29 @@ fn dispatch_rpc(
     }
 }
 
-fn emit_board_updated(state: &AppState, record: &BoardRecord, reason: &str) {
+fn emit_board_updated(state: &DaemonState, record: &BoardRecord, reason: &str) {
     let _ = state.events.send(DaemonEvent {
         kind: "board_updated".to_string(),
         workspace_key: Some(record.workspace_key.clone()),
         board_id: Some(record.board_id.clone()),
         data: serde_json::json!({ "reason": reason }),
+    });
+}
+
+fn emit_question_final(
+    state: &DaemonState,
+    record: &BoardRecord,
+    root: &str,
+    questions: &[Question],
+) {
+    let _ = state.events.send(DaemonEvent {
+        kind: "question_final".to_string(),
+        workspace_key: Some(record.workspace_key.clone()),
+        board_id: Some(record.board_id.clone()),
+        data: serde_json::json!({
+            "root": root,
+            "questions": questions,
+        }),
     });
 }
 
@@ -397,7 +493,7 @@ pub async fn run_daemon(data_dir: Option<PathBuf>, port: u16) -> Result<(), Daem
     set_owner_only_perms(&state_file)?;
 
     let (events, _) = broadcast::channel(128);
-    let app = build_router(AppState {
+    let app = build_router(DaemonState {
         store: store.clone(),
         token,
         addr: addr_str,
@@ -441,7 +537,7 @@ pub async fn spawn_daemon_task(
     set_owner_only_perms(&state_file)?;
 
     let (events, _) = broadcast::channel(128);
-    let app = build_router(AppState {
+    let app = build_router(DaemonState {
         store,
         token: token.clone(),
         addr: addr_str,
@@ -485,6 +581,10 @@ impl DaemonClient {
 
     pub fn base_url(&self) -> String {
         format!("http://{}", self.addr)
+    }
+
+    pub fn http_client(&self) -> &reqwest::Client {
+        &self.http
     }
 
     pub async fn health(&self) -> Result<HealthResponse, DaemonError> {
