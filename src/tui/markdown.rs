@@ -39,8 +39,8 @@ fn theme() -> &'static Theme {
         ts.themes
             .get("base16-ocean.dark")
             .or_else(|| ts.themes.values().next())
-            .expect("syntect has default themes")
-            .clone()
+            .cloned()
+            .unwrap_or_default()
     })
 }
 

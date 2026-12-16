@@ -14,17 +14,17 @@ pub enum ExampleError {
     RelativeImport { where_label: String, path: String },
 }
 
-fn relative_import_regex() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
+fn relative_import_regex() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r#"(?m)(?:\bfrom\s+|\bimport\s*\(\s*|\brequire\s*\(\s*|^\s*import\s+)["'](\.{1,2}/[^"']*)["']"#)
-            .expect("valid relative import regex")
+        Regex::new(r#"(?m)(?:\bfrom\s+|\bimport\s*\(\s*|\brequire\s*\(\s*|^\s*import\s+)["'](\.{1,2}/[^"']*)["']"#).ok()
     })
+    .as_ref()
 }
 
-fn other_label_regex() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)^other\b").expect("valid other label regex"))
+fn other_label_regex() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)^other\b").ok()).as_ref()
 }
 
 /// Refuses an example that imports a relative path (`./...` or `../...`), since
@@ -33,7 +33,7 @@ pub fn assert_runs_alone(example: Option<&str>, where_label: &str) -> Result<(),
     let Some(text) = example else {
         return Ok(());
     };
-    if let Some(caps) = relative_import_regex().captures(text) {
+    if let Some(caps) = relative_import_regex().and_then(|re| re.captures(text)) {
         if let Some(m) = caps.get(1) {
             return Err(ExampleError::RelativeImport {
                 where_label: where_label.to_string(),
@@ -63,8 +63,11 @@ pub fn assert_examples_run_alone(
 /// Strips any model-generated `"Other"` option (`/^other\b/i` on trimmed label),
 /// because the UI always provides a freeform Ask/Notes box for the user's own words.
 pub fn strip_other_options(options: Vec<QuestionOption>) -> Vec<QuestionOption> {
+    let Some(re) = other_label_regex() else {
+        return options;
+    };
     options
         .into_iter()
-        .filter(|opt| !other_label_regex().is_match(opt.label.trim()))
+        .filter(|opt| !re.is_match(opt.label.trim()))
         .collect()
 }

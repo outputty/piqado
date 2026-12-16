@@ -315,9 +315,15 @@ impl BoardStore {
         self.data_dir.join("piqado.db")
     }
 
+    fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, SqliteConnection>, StoreError> {
+        self.conn
+            .lock()
+            .map_err(|_| StoreError::Migration("sqlite connection mutex poisoned".to_string()))
+    }
+
     pub fn load_or_create(&self, workspace_dir: &Path) -> Result<BoardRecord, StoreError> {
         let (canonical, key) = workspace_key(workspace_dir)?;
-        let mut conn = self.conn.lock().expect("sqlite connection mutex poisoned");
+        let mut conn = self.lock_conn()?;
         let row: Option<BoardRow> = boards::table
             .filter(boards::workspace_key.eq(&key))
             .filter(boards::archived_at.is_null())
@@ -335,7 +341,7 @@ impl BoardStore {
     }
 
     pub fn save(&self, record: &BoardRecord) -> Result<PathBuf, StoreError> {
-        let mut conn = self.conn.lock().expect("sqlite connection mutex poisoned");
+        let mut conn = self.lock_conn()?;
         upsert_record(&mut conn, record)?;
         Ok(self.db_path())
     }
@@ -345,7 +351,7 @@ impl BoardStore {
         let fresh = BoardRecord::fresh(&canonical, key.clone())?;
         let now = Utc::now().to_rfc3339();
 
-        let mut conn = self.conn.lock().expect("sqlite connection mutex poisoned");
+        let mut conn = self.lock_conn()?;
         conn.transaction::<_, StoreError, _>(|conn| {
             diesel::update(
                 boards::table
@@ -363,7 +369,7 @@ impl BoardStore {
     }
 
     pub fn list_boards(&self) -> Result<Vec<BoardRecord>, StoreError> {
-        let mut conn = self.conn.lock().expect("sqlite connection mutex poisoned");
+        let mut conn = self.lock_conn()?;
         let rows: Vec<BoardRow> = boards::table
             .filter(boards::archived_at.is_null())
             .order(boards::updated_at.desc())
@@ -374,7 +380,7 @@ impl BoardStore {
 
     pub fn list_archives(&self, workspace_dir: &Path) -> Result<Vec<BoardRecord>, StoreError> {
         let (_, key) = workspace_key(workspace_dir)?;
-        let mut conn = self.conn.lock().expect("sqlite connection mutex poisoned");
+        let mut conn = self.lock_conn()?;
         let rows: Vec<BoardRow> = boards::table
             .filter(boards::workspace_key.eq(&key))
             .filter(boards::archived_at.is_not_null())
@@ -387,7 +393,7 @@ impl BoardStore {
     /// Ensures checkpoint #1 (`initial`) exists before the first user edit so the user can always
     /// revert back to the pre-edit board state.
     pub fn ensure_initial_checkpoint(&self, record: &BoardRecord) -> Result<(), StoreError> {
-        let mut conn = self.conn.lock().expect("sqlite connection mutex poisoned");
+        let mut conn = self.lock_conn()?;
         let count: i64 = checkpoints::table
             .filter(checkpoints::board_id.eq(&record.board_id))
             .count()
@@ -406,7 +412,7 @@ impl BoardStore {
         kind: &str,
         summary: &str,
     ) -> Result<Checkpoint, StoreError> {
-        let mut conn = self.conn.lock().expect("sqlite connection mutex poisoned");
+        let mut conn = self.lock_conn()?;
         append_checkpoint_in_tx(&mut conn, record, kind, summary)
     }
 
@@ -418,7 +424,7 @@ impl BoardStore {
         seq: i32,
     ) -> Result<BoardRecord, StoreError> {
         let mut record = self.load_or_create(workspace_dir)?;
-        let mut conn = self.conn.lock().expect("sqlite connection mutex poisoned");
+        let mut conn = self.lock_conn()?;
         let row: CheckpointRow = checkpoints::table
             .filter(checkpoints::board_id.eq(&record.board_id))
             .filter(checkpoints::seq.eq(seq))
