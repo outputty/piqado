@@ -114,13 +114,17 @@ pub fn render_question_page(
             _ => (Some(area), None),
         }
     } else {
-        let min_ans_h = (input_h + 3).max(5);
+        let min_ans_h = (input_h + 6).max(8);
         let max_custom_h = area.height.saturating_sub(5).max(min_ans_h);
         let answers_h = if let Some(custom_h) = app.answers_height {
             custom_h.clamp(min_ans_h, max_custom_h)
         } else {
-            let desired_ans_h = (answer_lines.len() as u16) + input_h + 2;
-            let max_ans_h = area.height.saturating_mul(55).saturating_div(100).max(8);
+            let desired_ans_h = (answer_lines.len() as u16) + input_h + 5;
+            let max_ans_h = area
+                .height
+                .saturating_mul(55)
+                .saturating_div(100)
+                .max(min_ans_h);
             desired_ans_h.min(max_ans_h).max(min_ans_h)
         };
         let rows = Layout::default()
@@ -219,18 +223,22 @@ pub fn render_question_page(
         let answers_block = Block::default()
             .title(answers_title)
             .borders(Borders::ALL)
-            .padding(Padding::new(1, 1, 0, 0))
+            .padding(Padding::new(1, 1, 1, 1))
             .border_style(Style::default().fg(answers_border));
         let ans_inner = answers_block.inner(a_area);
         frame.render_widget(answers_block, a_area);
 
         let a_chunks = Layout::default()
             .direction(Direction::Vertical)
-            .constraints([Constraint::Min(1), Constraint::Length(input_h)])
+            .constraints([
+                Constraint::Min(1),
+                Constraint::Length(1),
+                Constraint::Length(input_h),
+            ])
             .split(ans_inner);
 
         let opts_area = a_chunks[0];
-        let freeform_area = a_chunks[1];
+        let freeform_area = a_chunks[2];
         app.layout.answer_composer_area = Some(freeform_area);
 
         for (offset, opt_idx) in option_line_offsets {
@@ -300,7 +308,7 @@ pub fn render_answers_modal(
                 .add_modifier(Modifier::BOLD),
         )))
         .borders(Borders::ALL)
-        .padding(Padding::new(1, 1, 1, 0))
+        .padding(Padding::new(1, 1, 1, 1))
         .border_style(Style::default().fg(Color::Cyan));
     let inner = block.inner(win);
     frame.render_widget(block, win);
