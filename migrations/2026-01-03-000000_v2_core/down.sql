@@ -1,0 +1,4 @@
+DROP TABLE IF EXISTS v2_task_checkpoints;
+DROP TABLE IF EXISTS v2_tasks;
+DROP TABLE IF EXISTS v2_sessions;
+DROP TABLE IF EXISTS v2_projects;
