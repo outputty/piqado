@@ -11,7 +11,7 @@ use std::time::Duration;
 use base64::Engine as _;
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
-    EventStream, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+    EventStream, KeyboardEnhancementFlags, MouseEventKind, PopKeyboardEnhancementFlags,
     PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
@@ -31,6 +31,7 @@ use crate::tui::components::layout::{
 };
 use crate::tui::components::modals::{
     render_answers_modal, render_discussion_window, render_project_picker, render_revert_modal,
+    ActiveModal,
 };
 use crate::tui::components::pages::{
     render_action_log, render_question_page, render_section_page, render_summary_page,
@@ -90,7 +91,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         app.layout.sidebar_items.clear();
         app.layout.main_area = area;
         render_welcome_screen(frame, area, app);
-        if app.project_picker_open {
+        if app.modal.is_project_picker() {
             dim_backdrop(frame);
             render_project_picker(frame, full, app);
         }
@@ -99,9 +100,12 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         return;
     }
 
+    let current_record = app.current_board().cloned();
+    let current_board = current_record.as_ref().map(|r| r.to_board());
+
     if app.zoomed && app.focus == Focus::Sidebar {
         app.layout.main_area = Rect::default();
-        render_sidebar(frame, area, app);
+        render_sidebar(frame, area, app, current_board.as_ref());
         render_toolbar(frame, toolbar_area, app);
         capture_and_highlight(frame, app);
         return;
@@ -119,7 +123,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
             .direction(Direction::Horizontal)
             .constraints([Constraint::Length(sw), Constraint::Min(20)])
             .split(area);
-        render_sidebar(frame, chunks[0], app);
+        render_sidebar(frame, chunks[0], app, current_board.as_ref());
         app.layout.resize_handles.push((
             Rect::new(
                 chunks[0].x + chunks[0].width.saturating_sub(1),
@@ -134,7 +138,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
 
     app.layout.main_area = workspace_area;
 
-    let Some(record) = app.current_board().cloned() else {
+    let (Some(record), Some(board)) = (current_record, current_board) else {
         frame.render_widget(
             Paragraph::new("No active boards yet. Ask a question via MCP to start."),
             workspace_area,
@@ -143,7 +147,6 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         capture_and_highlight(frame, app);
         return;
     };
-    let board = record.to_board();
 
     if app.zoomed && app.focus == Focus::ActionLog {
         render_action_log(frame, workspace_area, app, &record);
@@ -211,20 +214,26 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         highlight_resize_handle(frame, app, handle);
     }
 
-    if let Some(seq) = app.revert_modal_seq {
-        dim_backdrop(frame);
-        render_revert_modal(frame, full, app, &record, seq);
-    } else if app.project_picker_open {
-        dim_backdrop(frame);
-        render_project_picker(frame, full, app);
-    } else if app.discussion_open {
-        dim_backdrop(frame);
-        render_discussion_window(frame, full, app, &board);
-    } else if app.answers_modal_open {
-        if let ActivePage::Question(code) = app.active_page.clone() {
+    match app.modal.clone() {
+        ActiveModal::Revert(st) => {
             dim_backdrop(frame);
-            render_answers_modal(frame, full, app, &board, &code);
+            render_revert_modal(frame, full, app, &record, st.seq);
         }
+        ActiveModal::ProjectPicker(_) => {
+            dim_backdrop(frame);
+            render_project_picker(frame, full, app);
+        }
+        ActiveModal::Discussion(_) => {
+            dim_backdrop(frame);
+            render_discussion_window(frame, full, app, &board);
+        }
+        ActiveModal::Answers(_) => {
+            if let ActivePage::Question(code) = app.active_page.clone() {
+                dim_backdrop(frame);
+                render_answers_modal(frame, full, app, &board, &code);
+            }
+        }
+        ActiveModal::None => {}
     }
 
     render_toolbar(frame, toolbar_area, app);
@@ -259,16 +268,18 @@ fn capture_and_highlight(frame: &mut Frame, app: &mut App) {
     let buf = frame.buffer_mut();
     let w = buf.area.width;
     let h = buf.area.height;
-    let mut screen = Vec::with_capacity(h as usize);
+    app.last_screen.resize_with(h as usize, Vec::new);
     for y in 0..h {
-        let mut row = Vec::with_capacity(w as usize);
+        let row = &mut app.last_screen[y as usize];
+        row.clear();
+        if row.capacity() < w as usize {
+            row.reserve(w as usize - row.capacity());
+        }
         for x in 0..w {
             let ch = buf[(x, y)].symbol().chars().next().unwrap_or(' ');
             row.push(ch);
         }
-        screen.push(row);
     }
-    app.last_screen = screen;
 
     if let Some(sel) = app.selection {
         let ((sx, sy), (ex, ey)) = normalize_points(sel.start, sel.end);
@@ -643,41 +654,70 @@ pub async fn run_tui(
     let mut events = EventStream::new();
     let mut anim_interval = tokio::time::interval(Duration::from_millis(350));
     anim_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut dirty = true;
     let res: Result<(), Box<dyn std::error::Error + Send + Sync>> = loop {
-        terminal.draw(|f| render(f, &mut app))?;
+        if dirty {
+            terminal.draw(|f| render(f, &mut app))?;
+            dirty = false;
+        }
 
         tokio::select! {
             _ = anim_interval.tick(), if app.is_discussion_replying() => {
                 app.anim_tick = app.anim_tick.wrapping_add(1);
+                dirty = true;
             }
             Some(Ok(evt)) = events.next() => {
+                // Skip no-op mouse hover events so cursor movement doesn't trigger full redraws.
+                if let Event::Mouse(m) = &evt {
+                    if matches!(m.kind, MouseEventKind::Moved)
+                        && app.drag_anchor.is_none()
+                        && app.active_resize.is_none()
+                    {
+                        continue;
+                    }
+                }
                 let action = match evt {
-                    Event::Key(k) => app.handle_key(k),
-                    Event::Mouse(m) => app.handle_mouse(m),
+                    Event::Key(k) => {
+                        dirty = true;
+                        app.handle_key(k)
+                    }
+                    Event::Mouse(m) => {
+                        dirty = true;
+                        app.handle_mouse(m)
+                    }
                     Event::Paste(text) => {
                         app.handle_paste(text);
+                        dirty = true;
+                        None
+                    }
+                    Event::Resize(_, _) => {
+                        dirty = true;
                         None
                     }
                     _ => None,
                 };
                 if let Some(act) = action {
-                    if matches!(act, TuiAction::Quit) {
-                        break Ok(());
-                    }
-                    let act_client = client.clone();
-                    let act_tx = tx.clone();
-                    tokio::spawn(async move {
-                        match execute_action(&act_client, act).await {
-                            Ok(_) => {
-                                if let Ok(boards) = fetch_boards(&act_client).await {
-                                    let _ = act_tx.send(AppEvent::BoardsUpdated(boards)).await;
+                    match act {
+                        TuiAction::Quit => break Ok(()),
+                        TuiAction::CopyText(text) => copy_to_clipboard(&text),
+                        TuiAction::OpenUrl(url) => open_url(&url),
+                        remote_act => {
+                            let act_client = client.clone();
+                            let act_tx = tx.clone();
+                            tokio::spawn(async move {
+                                match execute_action(&act_client, remote_act).await {
+                                    Ok(_) => {
+                                        if let Ok(boards) = fetch_boards(&act_client).await {
+                                            let _ = act_tx.send(AppEvent::BoardsUpdated(boards)).await;
+                                        }
+                                    }
+                                    Err(e) => {
+                                        let _ = act_tx.send(AppEvent::ActionError(e.to_string())).await;
+                                    }
                                 }
-                            }
-                            Err(e) => {
-                                let _ = act_tx.send(AppEvent::ActionError(e.to_string())).await;
-                            }
+                            });
                         }
-                    });
+                    }
                 }
             }
             Some(app_evt) = rx.recv() => {
@@ -690,6 +730,7 @@ pub async fn run_tui(
                     } => app.focus_workspace(boards, &workspace_key, code.as_deref()),
                     AppEvent::ActionError(msg) => app.status_message = Some(msg),
                 }
+                dirty = true;
             }
         }
     };

@@ -6,8 +6,15 @@ use ratatui::Frame;
 
 use crate::board::{MessageFrom, QuestionBoard};
 use crate::tui::app::App;
-use crate::tui::components::modals::render_discussion_options;
-use crate::tui::components::ui::{centered_rect, render_composer, render_scrollable_lines};
+use crate::tui::components::modals::{render_discussion_options, ActiveModal};
+use crate::tui::components::ui::{centered_rect, render_composer, render_scrollable, ScrollState};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DiscussionState {
+    pub scroll: ScrollState,
+    pub choice_idx: usize,
+    pub choice_msg_idx: Option<usize>,
+}
 
 /// Renders the distinct floating worktree-level Discussion window (opened on `i`, closed on `Esc`)
 /// that drives the active worktree with messages and drag-and-drop image attachments.
@@ -62,7 +69,7 @@ pub fn render_discussion_window(
 
     for round in &rounds {
         let r_key = format!("{prefix_key}:r{}", round.number);
-        let folded = app.folded_rounds.contains(&r_key);
+        let folded = app.is_round_folded(&r_key);
         round_offsets.push((disc_lines.len(), r_key));
         let fold_icon = if folded { "▸" } else { "▾" };
         let summary_txt = round
@@ -197,15 +204,16 @@ pub fn render_discussion_window(
         (chunks[0], None, chunks[1])
     };
 
-    render_scrollable_lines(
-        frame,
-        thread_area,
-        &mut app.discussion_scroll,
-        &mut app.discussion_scroll_max,
-        disc_lines,
-    );
+    let mut scroll_state = match &app.modal {
+        ActiveModal::Discussion(st) => st.scroll,
+        _ => ScrollState::default(),
+    };
+    render_scrollable(frame, thread_area, &mut scroll_state, disc_lines);
+    if let ActiveModal::Discussion(st) = &mut app.modal {
+        st.scroll = scroll_state;
+    }
 
-    let scroll = app.discussion_scroll as usize;
+    let scroll = scroll_state.offset as usize;
     for (line_idx, r_key) in round_offsets {
         if line_idx >= scroll {
             let rel_y = (line_idx - scroll) as u16;

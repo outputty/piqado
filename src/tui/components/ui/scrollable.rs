@@ -6,6 +6,30 @@ use ratatui::Frame;
 
 use crate::tui::app::App;
 
+/// Reusable vertical scroll state (analogous to Ratatui's `ListState` / `ScrollbarState`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ScrollState {
+    pub offset: u16,
+    pub max: u16,
+}
+
+impl ScrollState {
+    pub fn scroll_by(&mut self, delta: isize) {
+        let next = (self.offset as isize + delta).clamp(0, self.max as isize);
+        self.offset = next as u16;
+    }
+
+    pub fn set_max(&mut self, max: u16) {
+        self.max = max;
+        self.offset = self.offset.min(self.max);
+    }
+
+    pub fn reset(&mut self) {
+        self.offset = 0;
+        self.max = 0;
+    }
+}
+
 /// Shared scrollable body renderer with clamped offset and automatic scrollbar.
 pub fn render_scrollable_body(
     frame: &mut Frame,
@@ -13,17 +37,22 @@ pub fn render_scrollable_body(
     app: &mut App,
     lines: Vec<Line<'static>>,
 ) {
-    render_scrollable_lines(
-        frame,
-        area,
-        &mut app.scroll_offset,
-        &mut app.scroll_max,
-        lines,
-    );
+    let mut scroll = app.page_scroll();
+    render_scrollable(frame, area, &mut scroll, lines);
+    app.set_page_scroll(scroll);
 }
 
 pub fn wrapped_line_rows(line: &Line<'_>, width: usize) -> usize {
     line.width().max(1).div_ceil(width.max(1))
+}
+
+pub fn render_scrollable(
+    frame: &mut Frame,
+    area: Rect,
+    state: &mut ScrollState,
+    lines: Vec<Line<'static>>,
+) {
+    render_scrollable_lines(frame, area, &mut state.offset, &mut state.max, lines);
 }
 
 pub fn render_scrollable_lines(

@@ -28,7 +28,7 @@ pub fn render_discussion_options(
     frame.render_widget(popup_block, area);
 
     let active_idx = app
-        .discussion_choice_idx
+        .discussion_choice_idx()
         .min(choices.len().saturating_sub(1));
     let mut opt_lines = Vec::with_capacity(choices.len());
     for (i, choice) in choices.iter().enumerate() {

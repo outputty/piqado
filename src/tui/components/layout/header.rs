@@ -58,7 +58,7 @@ pub fn render_workspace_header(frame: &mut Frame, area: Rect, app: &mut App) {
 
     if let Some(group) = active_group {
         let proj_focused =
-            app.focus == Focus::Project && !app.is_composing() && !app.discussion_open;
+            app.focus == Focus::Project && !app.is_composing() && !app.modal.is_discussion();
         let arrow = if proj_focused { "▸" } else { "▾" };
         let proj_label = match (group.open_count > 0, other_projects > 0) {
             (true, true) => format!(
@@ -91,7 +91,7 @@ pub fn render_workspace_header(frame: &mut Frame, area: Rect, app: &mut App) {
 
         let open_ws = app.open_worktrees_for_active_project();
         let wt_focused =
-            app.focus == Focus::Worktrees && !app.is_composing() && !app.discussion_open;
+            app.focus == Focus::Worktrees && !app.is_composing() && !app.modal.is_discussion();
         let mut hidden_ws = 0usize;
         for ws in &open_ws {
             let rel = app::format_relative_time(&ws.updated_at);

@@ -40,11 +40,12 @@ pub fn render_summary_page(frame: &mut Frame, area: Rect, app: &mut App, board: 
     } else {
         " "
     };
-    let border = if app.focus == Focus::Question && !app.is_composing() && !app.discussion_open {
-        Color::Cyan
-    } else {
-        Color::DarkGray
-    };
+    let border =
+        if app.focus == Focus::Question && !app.is_composing() && !app.modal.is_discussion() {
+            Color::Cyan
+        } else {
+            Color::DarkGray
+        };
     let main_block = Block::default()
         .title(Line::from(vec![
             Span::styled(
@@ -162,7 +163,7 @@ pub fn render_summary_page(frame: &mut Frame, area: Rect, app: &mut App, board: 
 
     render_scrollable_body(frame, main_inner, app, lines);
 
-    let scroll = app.scroll_offset as usize;
+    let scroll = app.page_scroll().offset as usize;
     let vis_end = scroll + main_inner.height as usize;
     for (idx, url) in url_line_indices {
         if let Some(&(row_start, row_h, line_w)) = line_rows.get(idx) {

@@ -4,11 +4,16 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Padding, Paragraph};
 use ratatui::Frame;
 
-use crate::board::QuestionStatus;
+use crate::board::{QuestionBoard, QuestionStatus};
 use crate::tui::app::{ActivePage, App, Focus, SidebarItem};
-use crate::tui::components::ui::render_scrollable_lines;
+use crate::tui::components::ui::render_scrollable;
 
-pub fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut App) {
+pub fn render_sidebar(
+    frame: &mut Frame,
+    area: Rect,
+    app: &mut App,
+    board_opt: Option<&QuestionBoard>,
+) {
     app.layout.sidebar_area = area;
     app.layout.sidebar_items.clear();
     app.layout.hide_answered_rect = None;
@@ -46,10 +51,10 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut App) {
 
     // 1. Tree items: ★ Summary, Sections, indented Q1/Q1a/Q1aa
     let items = app.visible_sidebar_items();
-    let board_opt = app.current_board().map(|r| r.to_board());
+    let mut sidebar_scroll = app.sidebar_scroll();
     let mut lines = Vec::new();
     for (row_idx, item) in items.iter().enumerate() {
-        let visible_row = (row_idx as isize) - (app.sidebar_scroll as isize);
+        let visible_row = (row_idx as isize) - (sidebar_scroll.offset as isize);
         if visible_row >= 0 && (visible_row as u16) < chunks[0].height {
             let rect = Rect::new(
                 chunks[0].x,
@@ -110,13 +115,8 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut App) {
         };
         lines.push(line);
     }
-    render_scrollable_lines(
-        frame,
-        chunks[0],
-        &mut app.sidebar_scroll,
-        &mut app.sidebar_scroll_max,
-        lines,
-    );
+    render_scrollable(frame, chunks[0], &mut sidebar_scroll, lines);
+    app.set_sidebar_scroll(sidebar_scroll);
 
     // 2. Footer toggles: Hide answered + Archive
     let check = if app.hide_answered { "[x]" } else { "[ ]" };

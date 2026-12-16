@@ -8,7 +8,7 @@ use crate::board::{Question, QuestionBoard, QuestionStatus};
 use crate::tui::app::{ActivePage, App, ComposeTarget, Focus, InputMode, ResizeHandle};
 use crate::tui::components::ui::{
     push_blank_if_needed, push_code_section, push_markdown_section, render_composer,
-    render_scrollable_body, render_scrollable_lines,
+    render_scrollable, render_scrollable_body,
 };
 use crate::tui::markdown::render_markdown_with_width;
 
@@ -65,8 +65,8 @@ pub fn render_question_page(
 
         let is_focused = app.focus == Focus::Answers
             && !app.is_composing()
-            && !app.discussion_open
-            && !app.answers_modal_open
+            && !app.modal.is_discussion()
+            && !app.modal.is_answers()
             && app.focused_option == idx;
         let cursor = if is_focused { "▸" } else { " " };
         let style = if excluded.is_some() {
@@ -163,7 +163,7 @@ pub fn render_question_page(
         app.layout.breadcrumb_links = crumb_links;
 
         let q_border =
-            if app.focus == Focus::Question && !app.is_composing() && !app.discussion_open {
+            if app.focus == Focus::Question && !app.is_composing() && !app.modal.is_discussion() {
                 Color::Cyan
             } else {
                 Color::DarkGray
@@ -225,8 +225,8 @@ pub fn render_question_page(
         };
         let answers_border = if app.focus == Focus::Answers
             && !app.is_composing()
-            && !app.discussion_open
-            && !app.answers_modal_open
+            && !app.modal.is_discussion()
+            && !app.modal.is_answers()
         {
             Color::Cyan
         } else {
@@ -260,31 +260,28 @@ pub fn render_question_page(
         };
         app.layout.answer_composer_area = Some(freeform_area);
 
-        if app.answers_follow_focus && opts_area.height > 0 {
+        let mut answers_scroll = app.answers_scroll();
+        if app.answers_follow_focus() && opts_area.height > 0 {
             if let Some(&(target_row, _)) = option_line_offsets
                 .iter()
                 .find(|&&(_, idx)| idx == app.focused_option)
             {
                 let target = target_row as u16;
-                if target < app.answers_scroll {
-                    app.answers_scroll = target;
-                } else if target >= app.answers_scroll.saturating_add(opts_area.height) {
-                    app.answers_scroll = target.saturating_sub(opts_area.height.saturating_sub(1));
+                if target < answers_scroll.offset {
+                    answers_scroll.offset = target;
+                } else if target >= answers_scroll.offset.saturating_add(opts_area.height) {
+                    answers_scroll.offset =
+                        target.saturating_sub(opts_area.height.saturating_sub(1));
                 }
             }
-            app.answers_follow_focus = false;
+            app.set_answers_follow_focus(false);
         }
 
-        render_scrollable_lines(
-            frame,
-            opts_area,
-            &mut app.answers_scroll,
-            &mut app.answers_scroll_max,
-            answer_lines,
-        );
+        render_scrollable(frame, opts_area, &mut answers_scroll, answer_lines);
+        app.set_answers_scroll(answers_scroll);
 
         for (offset, opt_idx) in option_line_offsets {
-            let rel = (offset as isize) - (app.answers_scroll as isize);
+            let rel = (offset as isize) - (answers_scroll.offset as isize);
             if rel >= 0 && (rel as u16) < opts_area.height {
                 let y = opts_area.y + rel as u16;
                 app.layout
@@ -293,8 +290,8 @@ pub fn render_question_page(
             }
         }
 
-        let composing_answer = !app.discussion_open
-            && !app.answers_modal_open
+        let composing_answer = !app.modal.is_discussion()
+            && !app.modal.is_answers()
             && matches!(app.mode, InputMode::Compose(ComposeTarget::Answer));
         render_composer(
             frame,

@@ -6,10 +6,17 @@ use ratatui::Frame;
 
 use crate::board::QuestionBoard;
 use crate::tui::app::{App, ComposeTarget, InputMode};
+use crate::tui::components::modals::ActiveModal;
 use crate::tui::components::ui::{
-    centered_rect, render_composer, render_scrollable_lines, wrapped_line_rows,
+    centered_rect, render_composer, render_scrollable, wrapped_line_rows, ScrollState,
 };
 use crate::tui::markdown::render_markdown_with_width;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AnswersModalState {
+    pub scroll: ScrollState,
+    pub follow_focus: bool,
+}
 
 /// Unwraps every answer option with the answer as a bold heading and its detail/context
 /// rendered as paragraphs below, while allowing direct selection or freeform input.
@@ -205,32 +212,36 @@ pub fn render_answers_modal(
         }
     }
 
+    let (mut scroll_state, mut follow_focus) = match &app.modal {
+        ActiveModal::Answers(st) => (st.scroll, st.follow_focus),
+        _ => (ScrollState::default(), false),
+    };
+
     // Auto-scroll to keep the focused option heading in view when moving with ↑/↓/j/k.
-    if app.answers_modal_follow_focus {
+    if follow_focus {
         if let Some(&(target_row, _)) = heading_visual_rows
             .iter()
             .find(|&&(_, idx)| idx == app.focused_option)
         {
             let target = target_row as u16;
             let view_h = opts_area.height;
-            if target < app.answers_modal_scroll {
-                app.answers_modal_scroll = target;
-            } else if target >= app.answers_modal_scroll.saturating_add(view_h) {
-                app.answers_modal_scroll = target.saturating_sub(view_h.saturating_sub(1));
+            if target < scroll_state.offset {
+                scroll_state.offset = target;
+            } else if target >= scroll_state.offset.saturating_add(view_h) {
+                scroll_state.offset = target.saturating_sub(view_h.saturating_sub(1));
             }
         }
-        app.answers_modal_follow_focus = false;
+        follow_focus = false;
     }
 
-    render_scrollable_lines(
-        frame,
-        opts_area,
-        &mut app.answers_modal_scroll,
-        &mut app.answers_modal_scroll_max,
-        lines,
-    );
+    render_scrollable(frame, opts_area, &mut scroll_state, lines);
 
-    let scroll = app.answers_modal_scroll as usize;
+    if let ActiveModal::Answers(st) = &mut app.modal {
+        st.scroll = scroll_state;
+        st.follow_focus = follow_focus;
+    }
+
+    let scroll = scroll_state.offset as usize;
     for (vrow, opt_idx) in heading_visual_rows {
         if vrow >= scroll {
             let rel_y = (vrow - scroll) as u16;

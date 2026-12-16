@@ -29,11 +29,12 @@ pub fn render_section_page(
     } else {
         format!(" § {section_name} ")
     };
-    let border = if app.focus == Focus::Question && !app.is_composing() && !app.discussion_open {
-        Color::Cyan
-    } else {
-        Color::DarkGray
-    };
+    let border =
+        if app.focus == Focus::Question && !app.is_composing() && !app.modal.is_discussion() {
+            Color::Cyan
+        } else {
+            Color::DarkGray
+        };
     let main_block = Block::default()
         .title(Line::from(Span::styled(
             title,
