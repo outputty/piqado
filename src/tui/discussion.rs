@@ -6,7 +6,7 @@ use ratatui::Frame;
 
 use crate::board::{MessageFrom, QuestionBoard};
 use crate::tui::app::{ActivePage, App};
-use crate::tui::{render_composer, render_scrollable_lines};
+use crate::tui::{centered_rect, render_composer, render_scrollable_lines};
 
 /// Renders the distinct floating Discussion window (opened on `i`, closed on `Esc`)
 /// that drives the active worktree with messages and drag-and-drop image attachments.
@@ -180,24 +180,4 @@ pub fn render_discussion_window(
         "Message / drop image (Enter send • Shift+Enter newline)",
         true,
     );
-}
-
-fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
-    let vert = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Percentage((100 - percent_y) / 2),
-            Constraint::Percentage(percent_y),
-            Constraint::Percentage((100 - percent_y) / 2),
-        ])
-        .split(area);
-    let horiz = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Percentage((100 - percent_x) / 2),
-            Constraint::Percentage(percent_x),
-            Constraint::Percentage((100 - percent_x) / 2),
-        ])
-        .split(vert[1]);
-    horiz[1]
 }

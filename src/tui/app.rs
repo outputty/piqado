@@ -112,6 +112,7 @@ pub struct LayoutAreas {
     pub answers_area: Option<Rect>,
     pub action_log_area: Option<Rect>,
     pub discussion_window_area: Option<Rect>,
+    pub answers_modal_area: Option<Rect>,
     pub workspace_tabs: Vec<(Rect, usize)>,
     pub send_plan_button: Option<Rect>,
     pub hide_answered_rect: Option<Rect>,
@@ -119,9 +120,11 @@ pub struct LayoutAreas {
     pub sidebar_items: Vec<(Rect, SidebarItem)>,
     pub breadcrumb_links: Vec<(Rect, ActivePage)>,
     pub option_rows: Vec<(Rect, usize)>,
+    pub answers_modal_option_rows: Vec<(Rect, usize)>,
     pub answer_button: Option<Rect>,
     pub undo_button: Option<Rect>,
     pub answer_composer_area: Option<Rect>,
+    pub answers_modal_composer_area: Option<Rect>,
     pub checkpoint_rows: Vec<(Rect, i32)>,
     pub revert_button: Option<Rect>,
     pub round_headers: Vec<(Rect, String)>,
@@ -136,6 +139,8 @@ pub struct App {
     pub focus: Focus,
     pub zoomed: bool,
     pub discussion_open: bool,
+    pub answers_modal_open: bool,
+    pub answers_modal_follow_focus: bool,
     pub focused_option: usize,
     pub selected_checkpoint: usize,
     pub mode: InputMode,
@@ -145,12 +150,13 @@ pub struct App {
     pub selected_options: HashMap<String, Vec<usize>>,
     pub drafts: HashMap<String, TextArea<'static>>,
     pub pending_images: HashMap<String, Vec<ImageAttachment>>,
-    pub expanded_options: HashSet<(String, usize)>,
     pub folded_rounds: HashSet<String>,
     pub scroll_offset: u16,
     pub scroll_max: u16,
     pub answers_scroll: u16,
     pub answers_scroll_max: u16,
+    pub answers_modal_scroll: u16,
+    pub answers_modal_scroll_max: u16,
     pub discussion_scroll: u16,
     pub discussion_scroll_max: u16,
     pub action_log_scroll: u16,
@@ -186,6 +192,8 @@ impl App {
             focus: Focus::Answers,
             zoomed: false,
             discussion_open: false,
+            answers_modal_open: false,
+            answers_modal_follow_focus: false,
             focused_option: 0,
             selected_checkpoint,
             mode: InputMode::Browse,
@@ -195,12 +203,13 @@ impl App {
             selected_options: HashMap::new(),
             drafts: HashMap::new(),
             pending_images: HashMap::new(),
-            expanded_options: HashSet::new(),
             folded_rounds: HashSet::new(),
             scroll_offset: 0,
             scroll_max: 0,
             answers_scroll: 0,
             answers_scroll_max: 0,
+            answers_modal_scroll: 0,
+            answers_modal_scroll_max: 0,
             discussion_scroll: 0,
             discussion_scroll_max: 0,
             action_log_scroll: 0,
@@ -241,30 +250,50 @@ impl App {
             }
         }
         self.active_page = page;
+        self.answers_modal_open = false;
+        self.answers_modal_follow_focus = false;
         self.focused_option = 0;
         self.scroll_offset = 0;
         self.scroll_max = 0;
         self.answers_scroll = 0;
         self.answers_scroll_max = 0;
+        self.answers_modal_scroll = 0;
+        self.answers_modal_scroll_max = 0;
         self.discussion_scroll = 0;
         self.discussion_scroll_max = 0;
     }
 
-    pub fn is_option_expanded(&self, code: &str, idx: usize) -> bool {
-        self.expanded_options.contains(&(code.to_string(), idx))
-    }
-
-    pub fn toggle_option_details(&mut self, code: &str, idx: usize) {
-        let key = (code.to_string(), idx);
-        if !self.expanded_options.remove(&key) {
-            self.expanded_options.insert(key);
+    pub fn open_answers_modal(&mut self) {
+        if matches!(self.active_page, ActivePage::Question(_)) {
+            self.discussion_open = false;
+            self.answers_modal_open = true;
+            self.answers_modal_scroll = 0;
+            self.answers_modal_follow_focus = true;
+            self.mode = InputMode::Browse;
         }
     }
 
-    /// Scrolls whichever panel currently has focus (works for Sidebar, Question, Answers, ActionLog, or Discussion window).
+    pub fn close_answers_modal(&mut self) {
+        self.answers_modal_open = false;
+        self.answers_modal_follow_focus = false;
+        self.mode = InputMode::Browse;
+    }
+
+    pub fn scroll_answers_modal_by(&mut self, delta: isize) {
+        self.answers_modal_follow_focus = false;
+        let next = (self.answers_modal_scroll as isize + delta)
+            .clamp(0, self.answers_modal_scroll_max as isize);
+        self.answers_modal_scroll = next as u16;
+    }
+
+    /// Scrolls whichever panel currently has focus (works for Sidebar, Question, Answers, ActionLog, Discussion, or Expanded Answers modal).
     pub fn scroll_active_panel(&mut self, delta: isize) {
         if self.discussion_open {
             self.scroll_discussion_by(delta);
+            return;
+        }
+        if self.answers_modal_open {
+            self.scroll_answers_modal_by(delta);
             return;
         }
         let (off, max) = match self.focus {
@@ -277,6 +306,7 @@ impl App {
     }
 
     pub fn open_discussion(&mut self) {
+        self.answers_modal_open = false;
         self.discussion_open = true;
         self.mode = InputMode::Compose(ComposeTarget::Ask);
     }
@@ -740,6 +770,8 @@ impl App {
         let hit = |r: Rect| x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height;
         let candidates: Vec<Rect> = if self.discussion_open {
             self.layout.discussion_window_area.into_iter().collect()
+        } else if self.answers_modal_open {
+            self.layout.answers_modal_area.into_iter().collect()
         } else {
             let mut v = Vec::new();
             if let Some(r) = self.layout.question_area {
@@ -762,6 +794,8 @@ impl App {
     pub fn active_container_inner(&self) -> Option<Rect> {
         let outer = if self.discussion_open {
             self.layout.discussion_window_area
+        } else if self.answers_modal_open {
+            self.layout.answers_modal_area
         } else {
             match self.focus {
                 Focus::Sidebar => Some(self.layout.sidebar_area),
@@ -848,24 +882,32 @@ impl App {
                 KeyCode::PageDown => {
                     if self.discussion_open {
                         self.scroll_discussion_by(6);
+                    } else if self.answers_modal_open {
+                        self.scroll_answers_modal_by(6);
                     }
                     None
                 }
                 KeyCode::PageUp => {
                     if self.discussion_open {
                         self.scroll_discussion_by(-6);
+                    } else if self.answers_modal_open {
+                        self.scroll_answers_modal_by(-6);
                     }
                     None
                 }
                 KeyCode::Down if key.modifiers.contains(KeyModifiers::SHIFT) => {
                     if self.discussion_open {
                         self.scroll_discussion_by(2);
+                    } else if self.answers_modal_open {
+                        self.scroll_answers_modal_by(2);
                     }
                     None
                 }
                 KeyCode::Up if key.modifiers.contains(KeyModifiers::SHIFT) => {
                     if self.discussion_open {
                         self.scroll_discussion_by(-2);
+                    } else if self.answers_modal_open {
+                        self.scroll_answers_modal_by(-2);
                     }
                     None
                 }
@@ -897,6 +939,9 @@ impl App {
     }
 
     fn handle_browse_key(&mut self, key: KeyEvent) -> Option<TuiAction> {
+        if self.answers_modal_open {
+            return self.handle_answers_modal_key(key);
+        }
         match key.code {
             KeyCode::Char('q') => return Some(TuiAction::Quit),
             KeyCode::Char('S') => return self.send_plan_action(),
@@ -1004,9 +1049,7 @@ impl App {
                 }
             }
             KeyCode::Char('e') => {
-                if let ActivePage::Question(code) = self.active_page.clone() {
-                    self.toggle_option_details(&code, self.focused_option);
-                }
+                self.open_answers_modal();
             }
             KeyCode::PageDown => self.scroll_active_panel(8),
             KeyCode::PageUp => self.scroll_active_panel(-8),
@@ -1062,6 +1105,75 @@ impl App {
                 if matches!(self.active_page, ActivePage::Question(_)) {
                     self.focused_option = idx;
                     return self.toggle_and_persist_option(idx);
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+
+    fn handle_answers_modal_key(&mut self, key: KeyEvent) -> Option<TuiAction> {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('e') => {
+                self.close_answers_modal();
+            }
+            KeyCode::Char('q') => return Some(TuiAction::Quit),
+            KeyCode::Char('S') => return self.send_plan_action(),
+            KeyCode::Char('y') => return self.copy_active_container(),
+            KeyCode::Char('m') => {
+                self.show_raw_mermaid = !self.show_raw_mermaid;
+            }
+            KeyCode::Char('i') | KeyCode::Char('/') => {
+                self.open_discussion();
+            }
+            KeyCode::Char('n') => {
+                self.enter_compose(ComposeTarget::Answer);
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.scroll_answers_modal_by(-8);
+            }
+            KeyCode::Char('u') => {
+                if let (Some(b), ActivePage::Question(code)) =
+                    (self.current_board(), &self.active_page)
+                {
+                    return Some(TuiAction::Withdraw {
+                        workspace_dir: PathBuf::from(&b.workspace_dir),
+                        code: code.clone(),
+                    });
+                }
+            }
+            KeyCode::Char(' ') | KeyCode::Enter => {
+                return self.toggle_and_persist_option(self.focused_option);
+            }
+            KeyCode::Char(c) if ('1'..='9').contains(&c) => {
+                let idx = (c as usize) - ('1' as usize);
+                self.focused_option = idx;
+                self.answers_modal_follow_focus = true;
+                return self.toggle_and_persist_option(idx);
+            }
+            KeyCode::PageDown => self.scroll_answers_modal_by(8),
+            KeyCode::PageUp => self.scroll_answers_modal_by(-8),
+            KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.scroll_answers_modal_by(8);
+            }
+            KeyCode::Down if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                self.scroll_answers_modal_by(2);
+            }
+            KeyCode::Up if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                self.scroll_answers_modal_by(-2);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                let count = self.current_question_option_count();
+                if count > 0 {
+                    self.focused_option = (self.focused_option + 1) % count;
+                    self.answers_modal_follow_focus = true;
+                }
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                let count = self.current_question_option_count();
+                if count > 0 {
+                    self.focused_option = (self.focused_option + count - 1) % count;
+                    self.answers_modal_follow_focus = true;
                 }
             }
             _ => {}
@@ -1151,6 +1263,29 @@ impl App {
             if let Some(rect) = self.layout.composer_area {
                 if hit(rect) {
                     self.mode = InputMode::Compose(ComposeTarget::Ask);
+                }
+            }
+            return None;
+        }
+
+        if self.answers_modal_open {
+            if let Some(win) = self.layout.answers_modal_area {
+                if !hit(win) {
+                    self.close_answers_modal();
+                    return None;
+                }
+            }
+            for &(rect, opt_idx) in &self.layout.answers_modal_option_rows {
+                if hit(rect) {
+                    self.focused_option = opt_idx;
+                    self.mode = InputMode::Browse;
+                    return self.toggle_and_persist_option(opt_idx);
+                }
+            }
+            if let Some(rect) = self.layout.answers_modal_composer_area {
+                if hit(rect) {
+                    self.enter_compose(ComposeTarget::Answer);
+                    return None;
                 }
             }
             return None;

@@ -36,7 +36,7 @@ use crate::store::BoardRecord;
 use crate::tui::action_log::render_action_log;
 use crate::tui::app::{normalize_points, ActivePage, App, Focus, TuiAction};
 use crate::tui::discussion::render_discussion_window;
-use crate::tui::question::render_question_page;
+use crate::tui::question::{render_answers_modal, render_question_page};
 use crate::tui::section::render_section_page;
 use crate::tui::sidebar::render_sidebar;
 use crate::tui::summary::render_summary_page;
@@ -68,6 +68,9 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     app.layout.answers_area = None;
     app.layout.action_log_area = None;
     app.layout.discussion_window_area = None;
+    app.layout.answers_modal_area = None;
+    app.layout.answers_modal_option_rows.clear();
+    app.layout.answers_modal_composer_area = None;
     app.layout.composer_area = None;
     app.layout.answer_composer_area = None;
 
@@ -147,6 +150,11 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     if app.discussion_open {
         dim_backdrop(frame);
         render_discussion_window(frame, full, app, &board);
+    } else if app.answers_modal_open {
+        if let ActivePage::Question(code) = app.active_page.clone() {
+            dim_backdrop(frame);
+            render_answers_modal(frame, full, app, &board, &code);
+        }
     }
 
     render_toolbar(frame, toolbar_area, app);
@@ -293,6 +301,16 @@ fn render_toolbar(frame: &mut Frame, area: Rect, app: &App) {
             " DISCUSSION ",
             " Enter send • Shift+Enter newline • Drop image • Ctrl+x clear images • Shift+↑↓ scroll • Esc close",
         )
+    } else if app.answers_modal_open && app.is_composing() {
+        (
+            " ANSWER ",
+            " Enter submit • Shift+Enter newline • Ctrl+s send plan • Esc back",
+        )
+    } else if app.answers_modal_open {
+        (
+            " ANSWERS ",
+            " ↑↓ move • Space/Enter/1-9 select • n freeform • Shift+↑↓/PgUp/PgDn scroll • y copy • Esc/e close",
+        )
     } else if app.is_composing() {
         (
             " ANSWER ",
@@ -354,6 +372,30 @@ pub(crate) fn render_scrollable_body(
     );
 }
 
+pub(crate) fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
+    let vert = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Percentage((100 - percent_y) / 2),
+            Constraint::Percentage(percent_y),
+            Constraint::Percentage((100 - percent_y) / 2),
+        ])
+        .split(area);
+    let horiz = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage((100 - percent_x) / 2),
+            Constraint::Percentage(percent_x),
+            Constraint::Percentage((100 - percent_x) / 2),
+        ])
+        .split(vert[1]);
+    horiz[1]
+}
+
+pub(crate) fn wrapped_line_rows(line: &Line<'_>, width: usize) -> usize {
+    line.width().max(1).div_ceil(width.max(1))
+}
+
 pub(crate) fn render_scrollable_lines(
     frame: &mut Frame,
     area: Rect,
@@ -361,7 +403,8 @@ pub(crate) fn render_scrollable_lines(
     max: &mut u16,
     lines: Vec<Line<'static>>,
 ) {
-    let total_lines = lines.len() as u16;
+    let w = area.width.max(1) as usize;
+    let total_lines: u16 = lines.iter().map(|l| wrapped_line_rows(l, w)).sum::<usize>() as u16;
     *max = total_lines.saturating_sub(area.height);
     *offset = (*offset).min(*max);
 
