@@ -12,6 +12,11 @@ pub fn render_workspace_header(frame: &mut Frame, area: Rect, app: &mut App) {
     app.layout.add_worktree_rect = None;
     app.layout.send_plan_button = None;
 
+    if app.v2.session.is_some() {
+        render_v2_session_header(frame, area, app);
+        return;
+    }
+
     let mut spans: Vec<Span<'static>> = Vec::new();
     let mut x = area.x;
     if app.boards.is_empty() {
@@ -173,5 +178,101 @@ pub fn render_workspace_header(frame: &mut Frame, area: Rect, app: &mut App) {
             spans.push(Span::styled(btn_label, btn_style));
         }
     }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+fn render_v2_session_header(frame: &mut Frame, area: Rect, app: &mut App) {
+    let proj_name = app
+        .v2
+        .project
+        .as_ref()
+        .map(|p| p.name.as_str())
+        .unwrap_or("Project");
+    let session = app.v2.session.as_ref();
+    let sess_label = session
+        .and_then(|s| s.name.as_deref().or(Some(s.id.as_str())))
+        .unwrap_or("session");
+    let is_ro = app.is_readonly();
+    let task_title = app
+        .v2
+        .active_task
+        .as_ref()
+        .map(|t| t.title.as_str())
+        .unwrap_or("No active task");
+
+    let mut spans: Vec<Span<'static>> = vec![
+        Span::styled(
+            format!(" {proj_name} "),
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Magenta)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" → ", Style::default().fg(Color::DarkGray)),
+        Span::styled(
+            format!(" {sess_label} "),
+            Style::default()
+                .fg(Color::White)
+                .bg(Color::DarkGray)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" "),
+    ];
+
+    if is_ro {
+        spans.push(Span::styled(
+            " READ-ONLY (disconnected) ",
+            Style::default()
+                .fg(Color::White)
+                .bg(Color::Red)
+                .add_modifier(Modifier::BOLD),
+        ));
+    } else {
+        spans.push(Span::styled(
+            " ● LIVE ",
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+
+    spans.push(Span::styled(" → ", Style::default().fg(Color::DarkGray)));
+    spans.push(Span::styled(
+        format!(" {task_title} "),
+        Style::default()
+            .fg(Color::Black)
+            .bg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+    ));
+
+    if !is_ro {
+        if let Some(b) = app.current_board() {
+            let dirty = b.has_unsent_changes();
+            let label = if dirty {
+                " ● Send Plan (S) "
+            } else {
+                " ✓ Plan Sent (S) "
+            };
+            let style = if dirty {
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Green)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::Black).bg(Color::DarkGray)
+            };
+            let used: u16 = spans.iter().map(|s| s.content.chars().count() as u16).sum();
+            let btn_w = label.chars().count() as u16;
+            if area.width > used + btn_w {
+                let pad = (area.width - used - btn_w) as usize;
+                spans.push(Span::raw(" ".repeat(pad)));
+                let btn_x = area.x + area.width - btn_w;
+                app.layout.send_plan_button = Some(Rect::new(btn_x, area.y, btn_w, 1));
+                spans.push(Span::styled(label, style));
+            }
+        }
+    }
+
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }

@@ -793,3 +793,109 @@ fn workspace_state_isolation_and_markdown_cache() {
     let second = piqado::tui::markdown::render_markdown_with_width(md, false, Some(60));
     assert_eq!(first, second);
 }
+
+#[test]
+fn v2_session_header_readonly_badge_and_hierarchical_todos_panel() {
+    use piqado::domain::{
+        DomainEvent, EventEnvelope, ExternalLink, Project, Session, SessionStatus, SyncState, Task,
+        TodoItem, TodoKind, TodoStatus, UpsertProjectInput,
+    };
+
+    let project = Project::new(UpsertProjectInput {
+        id: "proj-1".into(),
+        name: "piqado".into(),
+        repo_root: Some("/tmp/piqado".into()),
+    })
+    .unwrap();
+    let mut session = Session::new("sess-1", "proj-1", Some("agent-1".into())).unwrap();
+    session.active_task_id = Some("task-1".into());
+    let task1 = Task::new("task-1", "proj-1", "Build Reactive TUI").unwrap();
+    let task2 = Task::new("task-2", "proj-1", "Cut over Pi Extension").unwrap();
+
+    let mut root_todo =
+        TodoItem::new("td-1", "proj-1", "task-1", TodoKind::Ticket, "Ship #45").unwrap();
+    root_todo.status = TodoStatus::InProgress;
+    root_todo.pr_url = Some("https://github.com/outputty/piqado/pull/51".into());
+    let mut child_todo = TodoItem::new(
+        "td-2",
+        "proj-1",
+        "task-1",
+        TodoKind::Step,
+        "Render Todos panel",
+    )
+    .unwrap();
+    child_todo.parent_id = Some("td-1".into());
+    child_todo.blocked_by = vec!["td-1".into()];
+    child_todo.external = Some(ExternalLink {
+        provider: "github".into(),
+        external_id: "GH-45".into(),
+        external_url: None,
+        etag: None,
+        sync_state: SyncState::Conflict,
+        last_synced_at: None,
+    });
+
+    let mut app = App::new(vec![]);
+    app.v2.tasks.push(task2.clone());
+    app.apply_v2_snapshot(
+        Some(project),
+        Some(session),
+        Some(task1),
+        vec![root_todo, child_todo],
+        5,
+    );
+    app.set_active_page(ActivePage::Todos);
+
+    let mut terminal = Terminal::new(TestBackend::new(130, 28)).unwrap();
+    terminal.draw(|f| render(f, &mut app)).unwrap();
+    let txt = buffer_text(&terminal);
+    assert!(txt.contains("piqado"));
+    assert!(txt.contains("agent-1"));
+    assert!(txt.contains("LIVE"));
+    assert!(txt.contains("Build Reactive TUI"));
+    assert!(txt.contains("Todos (0/2)"));
+    assert!(txt.contains("[ticket] Ship #45"));
+    assert!(txt.contains("[step] Render Todos panel"));
+    assert!(txt.contains("td-1"));
+    assert!(txt.contains("[conflict: GH-45]"));
+    assert!(app
+        .layout
+        .url_links
+        .iter()
+        .any(|(_, u)| u == "https://github.com/outputty/piqado/pull/51"));
+
+    // Task switch delta updates header immediately
+    let switch_env = EventEnvelope::new(
+        6,
+        "proj-1",
+        Some("sess-1".into()),
+        Some("task-2".into()),
+        DomainEvent::SessionActiveTaskChanged {
+            project_id: "proj-1".into(),
+            session_id: "sess-1".into(),
+            task_id: Some("task-2".into()),
+        },
+    );
+    assert_eq!(app.apply_v2_delta(&switch_env), Some("task-2".to_string()));
+    terminal.draw(|f| render(f, &mut app)).unwrap();
+    let txt_switched = buffer_text(&terminal);
+    assert!(txt_switched.contains("Cut over Pi Extension"));
+
+    // Disconnect delta flips header + toolbar to READ-ONLY (disconnected)
+    let ro_env = EventEnvelope::new(
+        7,
+        "proj-1",
+        Some("sess-1".into()),
+        None,
+        DomainEvent::SessionStatusChanged {
+            project_id: "proj-1".into(),
+            session_id: "sess-1".into(),
+            status: SessionStatus::ReadOnly,
+        },
+    );
+    app.apply_v2_delta(&ro_env);
+    terminal.draw(|f| render(f, &mut app)).unwrap();
+    let txt_ro = buffer_text(&terminal);
+    assert!(txt_ro.contains("READ-ONLY (disconnected)"));
+    assert!(txt_ro.contains("editing disabled"));
+}

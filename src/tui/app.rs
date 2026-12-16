@@ -6,6 +6,10 @@ use ratatui::layout::Rect;
 use tui_textarea::TextArea;
 
 use crate::board::{ImageAttachment, Question, QuestionStatus};
+use crate::domain::{
+    DomainEvent, EventEnvelope, Project, Session, SessionStatus, Task, TodoItem, TodoKind,
+    TodoStatus, UpsertProjectInput,
+};
 use crate::store::BoardRecord;
 use crate::tui::components::modals::{
     ActiveModal, AnswersModalState, DiscussionState, ProjectPickerState, RevertModalState,
@@ -15,6 +19,7 @@ use crate::tui::components::ui::ScrollState;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActivePage {
     Summary,
+    Todos,
     Section(String),
     Question(String),
 }
@@ -22,6 +27,7 @@ pub enum ActivePage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SidebarItem {
     Summary,
+    Todos,
     Section(String),
     Question { code: String, depth: usize },
 }
@@ -195,8 +201,20 @@ pub struct WorkspaceUiState {
     pub sidebar_scroll: ScrollState,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct V2SessionState {
+    pub project: Option<Project>,
+    pub session: Option<Session>,
+    pub active_task: Option<Task>,
+    pub tasks: Vec<Task>,
+    pub todos: Vec<TodoItem>,
+    pub last_seq: u64,
+    pub todos_scroll: ScrollState,
+}
+
 pub struct App {
     pub boards: Vec<BoardRecord>,
+    pub v2: V2SessionState,
     pub active_project: Option<String>,
     pub active_workspace_idx: usize,
     pub open_worktrees: HashMap<String, Vec<String>>,
@@ -264,6 +282,7 @@ impl App {
             .unwrap_or(0);
         Self {
             boards,
+            v2: V2SessionState::default(),
             active_project,
             active_workspace_idx,
             open_worktrees,
@@ -379,6 +398,10 @@ impl App {
     }
 
     pub fn enter_compose(&mut self, target: ComposeTarget) {
+        if self.is_readonly() {
+            self.status_message = Some("Read-only session (agent disconnected)".into());
+            return;
+        }
         let valid_target = match (&self.active_page, target) {
             (ActivePage::Question(_), ComposeTarget::Answer) => ComposeTarget::Answer,
             _ => ComposeTarget::Ask,
@@ -427,6 +450,10 @@ impl App {
     }
 
     pub fn open_revert_modal(&mut self) {
+        if self.is_readonly() {
+            self.status_message = Some("Read-only session (agent disconnected)".into());
+            return;
+        }
         let seq = self
             .current_board()
             .and_then(|b| b.checkpoints.get(self.selected_checkpoint))
@@ -837,6 +864,10 @@ impl App {
     }
 
     pub fn open_discussion(&mut self) {
+        if self.is_readonly() {
+            self.status_message = Some("Read-only session (agent disconnected)".into());
+            return;
+        }
         if !self.modal.is_discussion() {
             self.modal = ActiveModal::Discussion(DiscussionState::default());
         }
@@ -1080,6 +1111,7 @@ impl App {
             .unwrap_or("none");
         let page = match &self.active_page {
             ActivePage::Summary => "summary".to_string(),
+            ActivePage::Todos => "todos".to_string(),
             ActivePage::Section(s) => format!("section:{s}"),
             ActivePage::Question(c) => format!("question:{c}"),
         };
@@ -1148,6 +1180,9 @@ impl App {
 
     pub fn visible_sidebar_items(&self) -> Vec<SidebarItem> {
         let mut items = vec![SidebarItem::Summary];
+        if !self.v2.todos.is_empty() || self.active_page == ActivePage::Todos {
+            items.push(SidebarItem::Todos);
+        }
         let Some(record) = self.current_board() else {
             return items;
         };
@@ -1244,6 +1279,10 @@ impl App {
     /// Toggles option `idx` visually and persists the local selection on the board (without logging
     /// to the Action Log — the Action Log only records conscious submissions to the session).
     pub fn toggle_and_persist_option(&mut self, idx: usize) -> Option<TuiAction> {
+        if self.is_readonly() {
+            self.status_message = Some("Read-only session (agent disconnected)".into());
+            return None;
+        }
         let record = self.current_board()?.clone();
         let ActivePage::Question(code) = self.active_page.clone() else {
             return None;
@@ -1454,10 +1493,19 @@ impl App {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> Option<TuiAction> {
+        let action = self.handle_key_inner(key);
+        self.guard_action(action)
+    }
+
+    fn handle_key_inner(&mut self, key: KeyEvent) -> Option<TuiAction> {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             return Some(TuiAction::Quit);
         }
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('s') {
+            if self.is_readonly() {
+                self.status_message = Some("Read-only session (agent disconnected)".into());
+                return None;
+            }
             return self.send_plan_action();
         }
 
@@ -1642,17 +1690,30 @@ impl App {
             KeyCode::Char('p') => {
                 self.open_project_picker();
             }
+            KeyCode::Char('t') => {
+                self.set_active_page(ActivePage::Todos);
+            }
             KeyCode::Char('i') | KeyCode::Char('/') => {
-                self.open_discussion();
+                if self.is_readonly() {
+                    self.status_message = Some("Read-only session (agent disconnected)".into());
+                } else {
+                    self.open_discussion();
+                }
             }
             KeyCode::Char('n') => {
-                if matches!(self.active_page, ActivePage::Question(_)) {
+                if self.is_readonly() {
+                    self.status_message = Some("Read-only session (agent disconnected)".into());
+                } else if matches!(self.active_page, ActivePage::Question(_)) {
                     self.focus = Focus::Answers;
                     self.enter_compose(ComposeTarget::Answer);
                 }
             }
             KeyCode::Char('r') if self.focus == Focus::ActionLog => {
-                self.open_revert_modal();
+                if self.is_readonly() {
+                    self.status_message = Some("Read-only session (agent disconnected)".into());
+                } else {
+                    self.open_revert_modal();
+                }
             }
             KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.scroll_active_panel(-8);
@@ -2059,6 +2120,11 @@ impl App {
     }
 
     pub fn handle_mouse(&mut self, mouse: MouseEvent) -> Option<TuiAction> {
+        let action = self.handle_mouse_inner(mouse);
+        self.guard_action(action)
+    }
+
+    fn handle_mouse_inner(&mut self, mouse: MouseEvent) -> Option<TuiAction> {
         let hit_pt = |r: Rect, x: u16, y: u16| {
             x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height
         };
@@ -2286,6 +2352,7 @@ impl App {
             if hit(*rect) {
                 let page = match item {
                     SidebarItem::Summary => ActivePage::Summary,
+                    SidebarItem::Todos => ActivePage::Todos,
                     SidebarItem::Section(s) => ActivePage::Section(s.clone()),
                     SidebarItem::Question { code, .. } => ActivePage::Question(code.clone()),
                 };
@@ -2376,6 +2443,7 @@ impl App {
             .iter()
             .position(|it| match (it, &self.active_page) {
                 (SidebarItem::Summary, ActivePage::Summary) => true,
+                (SidebarItem::Todos, ActivePage::Todos) => true,
                 (SidebarItem::Section(a), ActivePage::Section(b)) => a == b,
                 (SidebarItem::Question { code: a, .. }, ActivePage::Question(b)) => a == b,
                 _ => false,
@@ -2384,6 +2452,7 @@ impl App {
         let next_idx = (cur_idx as isize + delta).rem_euclid(items.len() as isize) as usize;
         let next_page = match &items[next_idx] {
             SidebarItem::Summary => ActivePage::Summary,
+            SidebarItem::Todos => ActivePage::Todos,
             SidebarItem::Section(s) => ActivePage::Section(s.clone()),
             SidebarItem::Question { code, .. } => ActivePage::Question(code.clone()),
         };
@@ -2482,5 +2551,310 @@ pub fn format_relative_time(iso: &str) -> String {
         format!("{}d", secs / 86_400)
     } else {
         format!("{}mo", secs / (86_400 * 30))
+    }
+}
+
+impl App {
+    /// Returns true when attached to a v2 session that has transitioned to `SessionStatus::ReadOnly`.
+    pub fn is_readonly(&self) -> bool {
+        self.v2
+            .session
+            .as_ref()
+            .is_some_and(|s| s.status == SessionStatus::ReadOnly)
+    }
+
+    /// Blocks mutating `TuiAction`s when the attached v2 session is read-only, while preserving
+    /// navigation, inspection, copy, URL opening, and quit actions.
+    fn guard_action(&mut self, action: Option<TuiAction>) -> Option<TuiAction> {
+        let act = action?;
+        if !self.is_readonly() {
+            return Some(act);
+        }
+        match act {
+            TuiAction::CopyText(_)
+            | TuiAction::OpenUrl(_)
+            | TuiAction::Quit
+            | TuiAction::ToggleHideAnswered { .. } => Some(act),
+            TuiAction::Answer { .. }
+            | TuiAction::Withdraw { .. }
+            | TuiAction::Steer { .. }
+            | TuiAction::AskAgent { .. }
+            | TuiAction::AskSection { .. }
+            | TuiAction::PickChoice { .. }
+            | TuiAction::PickDiscussionChoice { .. }
+            | TuiAction::ArchiveBoard { .. }
+            | TuiAction::RevertCheckpoint { .. }
+            | TuiAction::SendPlan { .. } => {
+                self.status_message = Some("Read-only session (agent disconnected)".into());
+                None
+            }
+        }
+    }
+
+    /// Bootstrap v2 reactive state from `session.snapshot` / `task.snapshot` without polling `board.list`.
+    pub fn apply_v2_snapshot(
+        &mut self,
+        project: Option<Project>,
+        session: Option<Session>,
+        task: Option<Task>,
+        todos: Vec<TodoItem>,
+        last_seq: u64,
+    ) {
+        self.v2.project = project;
+        self.v2.session = session;
+        self.v2.last_seq = self.v2.last_seq.max(last_seq);
+        if let Some(t) = task {
+            self.apply_v2_task_snapshot(t, todos, last_seq);
+        } else {
+            self.v2.active_task = None;
+            self.v2.todos = todos;
+        }
+    }
+
+    /// Switch the TUI's active task and todos to `task`, projecting its Q&A/summary/checkpoints
+    /// into the active board view so zero `board.list` refetches are needed.
+    pub fn apply_v2_task_snapshot(&mut self, task: Task, todos: Vec<TodoItem>, last_seq: u64) {
+        self.v2.last_seq = self.v2.last_seq.max(last_seq);
+        if let Some(existing) = self.v2.tasks.iter_mut().find(|t| t.id == task.id) {
+            *existing = task.clone();
+        } else {
+            self.v2.tasks.push(task.clone());
+        }
+        self.v2.active_task = Some(task.clone());
+        self.v2.todos = todos;
+        self.sync_v2_task_to_board(&task);
+    }
+
+    fn sync_v2_task_to_board(&mut self, task: &Task) {
+        let project_name = self
+            .v2
+            .project
+            .as_ref()
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| task.project_id.clone());
+        let workspace_dir = self
+            .v2
+            .project
+            .as_ref()
+            .and_then(|p| p.repo_root.clone())
+            .unwrap_or_else(|| format!("/{project_name}/{}", task.id));
+        let workspace_key = format!("v2:{}", task.id);
+        let checkpoints: Vec<crate::store::Checkpoint> = task
+            .checkpoints
+            .iter()
+            .map(|c| crate::store::Checkpoint {
+                seq: c.seq,
+                kind: c.kind.clone(),
+                summary: c.summary.clone(),
+                created_at: c.created_at.clone(),
+                snapshot: None,
+            })
+            .collect();
+        let record = BoardRecord {
+            board_id: task.id.clone(),
+            workspace_key: workspace_key.clone(),
+            workspace_dir,
+            session_id: self.v2.session.as_ref().map(|s| s.id.clone()),
+            hide_answered: task.hide_answered,
+            questions: task.questions.clone(),
+            sections: task.sections.clone(),
+            summary: task.summary.clone(),
+            checkpoints,
+            updated_at: task.updated_at.clone(),
+            archived_at: None,
+        };
+
+        if let Some(pos) = self
+            .boards
+            .iter()
+            .position(|b| b.workspace_key == workspace_key)
+        {
+            self.boards[pos] = record;
+            self.active_workspace_idx = pos;
+        } else {
+            self.boards.push(record);
+            self.active_workspace_idx = self.boards.len() - 1;
+        }
+        self.active_project = Some(project_name.clone());
+        let open = self.open_worktrees.entry(project_name.clone()).or_default();
+        if !open.contains(&workspace_key) {
+            open.push(workspace_key.clone());
+        }
+        self.last_project_worktree
+            .insert(project_name, workspace_key);
+        if !matches!(self.active_page, ActivePage::Todos) {
+            self.active_page = task
+                .questions
+                .iter()
+                .find(|q| q.status == QuestionStatus::Open)
+                .or_else(|| task.questions.first())
+                .map(|q| ActivePage::Question(q.code.clone()))
+                .unwrap_or(ActivePage::Summary);
+        }
+    }
+
+    /// Apply a single typed `EventEnvelope` delta from `/v2/events` directly to `App` state.
+    ///
+    /// Returns `Some(task_id)` when `session.active_task` switched to a task that is not yet
+    /// cached locally so the caller can fetch `task.snapshot` once.
+    pub fn apply_v2_delta(&mut self, envelope: &EventEnvelope) -> Option<String> {
+        if envelope.seq > 0 && envelope.seq <= self.v2.last_seq {
+            return None;
+        }
+        self.v2.last_seq = self.v2.last_seq.max(envelope.seq);
+
+        match &envelope.event {
+            DomainEvent::ProjectUpserted { project_id, name } => {
+                if let Some(ref mut proj) = self.v2.project {
+                    if proj.id == *project_id {
+                        proj.name = name.clone();
+                    }
+                } else if let Ok(proj) = Project::new(UpsertProjectInput {
+                    id: project_id.clone(),
+                    name: name.clone(),
+                    repo_root: None,
+                }) {
+                    self.v2.project = Some(proj);
+                }
+            }
+            DomainEvent::SessionAttached {
+                project_id,
+                session_id,
+            } => {
+                if self.v2.project.is_none() {
+                    if let Ok(proj) = Project::new(UpsertProjectInput {
+                        id: project_id.clone(),
+                        name: project_id.clone(),
+                        repo_root: None,
+                    }) {
+                        self.v2.project = Some(proj);
+                    }
+                }
+                if let Ok(sess) = Session::new(session_id, project_id, None) {
+                    self.v2.session = Some(sess);
+                    self.status_message = Some(format!("Session '{session_id}' attached — live"));
+                }
+            }
+            DomainEvent::SessionStatusChanged {
+                session_id, status, ..
+            } => {
+                if let Some(ref mut sess) = self.v2.session {
+                    if sess.id == *session_id {
+                        sess.status = *status;
+                        if *status == SessionStatus::ReadOnly {
+                            self.mode = InputMode::Browse;
+                            if self.modal.is_discussion() || self.modal.revert_seq().is_some() {
+                                self.modal = ActiveModal::None;
+                            }
+                            self.status_message =
+                                Some("Session disconnected — read-only mode".into());
+                        } else {
+                            self.status_message = Some("Session reconnected — live".into());
+                        }
+                    }
+                }
+            }
+            DomainEvent::SessionActiveTaskChanged {
+                session_id,
+                task_id,
+                ..
+            } => {
+                if let Some(ref mut sess) = self.v2.session {
+                    if sess.id == *session_id {
+                        sess.active_task_id = task_id.clone();
+                    }
+                }
+                match task_id {
+                    Some(tid) => {
+                        self.v2.todos.clear();
+                        self.set_page_scroll(ScrollState::default());
+                        if let Some(cached) = self.v2.tasks.iter().find(|t| t.id == *tid).cloned() {
+                            self.v2.active_task = Some(cached.clone());
+                            self.sync_v2_task_to_board(&cached);
+                            self.status_message =
+                                Some(format!("Switched to task: {}", cached.title));
+                        }
+                        return Some(tid.clone());
+                    }
+                    None => {
+                        self.v2.active_task = None;
+                        self.v2.todos.clear();
+                        self.set_page_scroll(ScrollState::default());
+                    }
+                }
+            }
+            DomainEvent::TaskCreated { task_id, title, .. } => {
+                if let Some(ref mut t) = self.v2.active_task {
+                    if t.id == *task_id {
+                        t.title = title.clone();
+                    }
+                }
+            }
+            DomainEvent::TaskUpdated {
+                task_id, status, ..
+            } => {
+                if let Some(ref mut t) = self.v2.active_task {
+                    if t.id == *task_id {
+                        t.status = *status;
+                    }
+                }
+            }
+            DomainEvent::TodoUpserted {
+                project_id,
+                task_id,
+                todo_id,
+                title,
+                status,
+            } => {
+                let parsed_status = TodoStatus::parse(status).unwrap_or(TodoStatus::Pending);
+                if let Some(existing) = self.v2.todos.iter_mut().find(|t| t.id == *todo_id) {
+                    existing.subject = title.clone();
+                    existing.status = parsed_status;
+                    existing.updated_at = envelope.occurred_at.clone();
+                } else if self
+                    .v2
+                    .active_task
+                    .as_ref()
+                    .is_none_or(|t| t.id == *task_id)
+                {
+                    if let Ok(mut item) =
+                        TodoItem::new(todo_id, project_id, task_id, TodoKind::Step, title)
+                    {
+                        item.status = parsed_status;
+                        item.updated_at = envelope.occurred_at.clone();
+                        self.v2.todos.push(item);
+                    }
+                }
+            }
+            DomainEvent::TodoDeleted { todo_id, .. } => {
+                self.v2.todos.retain(|t| t.id != *todo_id);
+            }
+            DomainEvent::QuestionAnswered {
+                code,
+                answer,
+                status,
+                ..
+            } => {
+                if let Some(board) = self.boards.get_mut(self.active_workspace_idx) {
+                    if let Some(q) = board.questions.iter_mut().find(|q| q.code == *code) {
+                        q.answer = Some(answer.clone());
+                        q.status = *status;
+                    }
+                }
+            }
+            DomainEvent::QuestionDropped { code, .. } => {
+                if let Some(board) = self.boards.get_mut(self.active_workspace_idx) {
+                    if let Some(q) = board.questions.iter_mut().find(|q| q.code == *code) {
+                        q.status = QuestionStatus::Dropped;
+                    }
+                }
+            }
+            DomainEvent::SessionDetached { .. }
+            | DomainEvent::QuestionAsked { .. }
+            | DomainEvent::DiscussionMessageAdded { .. }
+            | DomainEvent::SummaryUpdated { .. }
+            | DomainEvent::CheckpointRecorded { .. } => {}
+        }
+        None
     }
 }

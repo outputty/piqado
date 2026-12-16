@@ -8,6 +8,30 @@ use crate::tui::app::{App, Focus};
 use crate::tui::components::modals::ActiveModal;
 
 pub fn render_toolbar(frame: &mut Frame, area: Rect, app: &App) {
+    if app.is_readonly() {
+        let mut spans = vec![
+            Span::styled(
+                " READ-ONLY (disconnected) ",
+                Style::default()
+                    .fg(Color::White)
+                    .bg(Color::Red)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                " ↑↓/Shift+↑↓ scroll • e details • t todos • y/drag copy • q quit (editing disabled)",
+                Style::default().fg(Color::Gray),
+            ),
+        ];
+        if let Some(ref msg) = app.status_message {
+            spans.push(Span::styled(
+                format!("  [{msg}]"),
+                Style::default().fg(Color::Yellow),
+            ));
+        }
+        frame.render_widget(Paragraph::new(Line::from(spans)), area);
+        return;
+    }
+
     let (badge, tips) = match &app.modal {
         ActiveModal::Revert(_) => (
             " REVERT ",

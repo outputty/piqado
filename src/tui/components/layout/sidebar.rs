@@ -67,6 +67,7 @@ pub fn render_sidebar(
 
         let is_active = match (item, &app.active_page) {
             (SidebarItem::Summary, ActivePage::Summary) => true,
+            (SidebarItem::Todos, ActivePage::Todos) => true,
             (SidebarItem::Section(a), ActivePage::Section(b)) => a == b,
             (SidebarItem::Question { code: a, .. }, ActivePage::Question(b)) => a == b,
             _ => false,
@@ -82,6 +83,23 @@ pub fn render_sidebar(
 
         let line = match item {
             SidebarItem::Summary => Line::from(Span::styled("★ Summary", row_style)),
+            SidebarItem::Todos => {
+                let done = app
+                    .v2
+                    .todos
+                    .iter()
+                    .filter(|t| t.status == crate::domain::TodoStatus::Completed)
+                    .count();
+                let total = app.v2.todos.len();
+                Line::from(Span::styled(
+                    format!("☑ Todos ({done}/{total})"),
+                    if is_active {
+                        row_style
+                    } else {
+                        Style::default().fg(Color::Green)
+                    },
+                ))
+            }
             SidebarItem::Section(sec) => Line::from(Span::styled(
                 format!("§ {sec}"),
                 if is_active {
