@@ -295,7 +295,6 @@ fn capture_and_highlight(frame: &mut Frame, app: &mut App) {
 fn render_workspace_header(frame: &mut Frame, area: Rect, app: &mut App) {
     app.layout.project_pill_rect = None;
     app.layout.workspace_tabs.clear();
-    app.layout.add_worktree_rect = None;
     app.layout.send_plan_button = None;
 
     let mut spans: Vec<Span<'static>> = Vec::new();
@@ -374,11 +373,11 @@ fn render_workspace_header(frame: &mut Frame, area: Rect, app: &mut App) {
             x = x.saturating_add(3);
         }
 
-        let open_ws = app.open_workspaces_for_active_project();
+        let worktrees = &group.workspaces;
         let wt_focused =
             app.focus == Focus::Worktrees && !app.is_composing() && !app.discussion_open;
         let mut hidden_ws = 0usize;
-        for ws in &open_ws {
+        for ws in worktrees {
             let rel = app::format_relative_time(&ws.updated_at);
             let is_active = ws.board_idx == app.active_workspace_idx;
             let prefix = if is_active && wt_focused { "▸ " } else { "" };
@@ -427,24 +426,11 @@ fn render_workspace_header(frame: &mut Frame, area: Rect, app: &mut App) {
             spans.push(Span::raw(" "));
         }
         if hidden_ws > 0 {
-            let more = format!("+{hidden_ws} ");
+            let more = format!("+{hidden_ws}");
             let mw = more.chars().count() as u16;
             if x + mw <= max_left_x {
                 spans.push(Span::styled(more, Style::default().fg(Color::DarkGray)));
                 x = x.saturating_add(mw);
-            }
-        }
-        let has_more_worktrees = group.workspaces.len() > open_ws.len() || other_projects > 0;
-        if has_more_worktrees {
-            let add_label = " + ";
-            let aw = add_label.chars().count() as u16;
-            if x + aw <= max_left_x {
-                app.layout.add_worktree_rect = Some(Rect::new(x, area.y, aw, 1));
-                x = x.saturating_add(aw);
-                spans.push(Span::styled(
-                    add_label,
-                    Style::default().fg(Color::DarkGray),
-                ));
             }
         }
     }
@@ -472,7 +458,7 @@ fn render_project_picker(frame: &mut Frame, full: Rect, app: &mut App) {
 
     let block = Block::default()
         .title(Line::from(Span::styled(
-            " Projects & Worktrees  [Type to filter • ↑↓ move • Enter open • Esc close] ",
+            " Projects  [Type to filter • ↑↓ move • Enter select • Esc close] ",
             Style::default()
                 .fg(Color::Magenta)
                 .add_modifier(Modifier::BOLD),
@@ -498,10 +484,7 @@ fn render_project_picker(frame: &mut Frame, full: Rect, app: &mut App) {
     let filter_line = if app.project_picker_query.is_empty() {
         Line::from(vec![
             Span::styled("Filter: ", Style::default().fg(Color::Magenta)),
-            Span::styled(
-                "Type project or workspace name...",
-                Style::default().fg(Color::DarkGray),
-            ),
+            Span::styled("Type project name...", Style::default().fg(Color::DarkGray)),
         ])
     } else {
         Line::from(vec![
@@ -523,82 +506,62 @@ fn render_project_picker(frame: &mut Frame, full: Rect, app: &mut App) {
         filter_area,
     );
 
+    let active_proj = app
+        .current_board()
+        .map(BoardRecord::project_name)
+        .unwrap_or_default();
     let groups = app.filtered_projects();
     let mut lines: Vec<Line<'static>> = Vec::new();
-    let mut row_hits: Vec<(usize, usize)> = Vec::new();
-    let mut selectable_idx = 0usize;
+    let mut row_hits: Vec<(usize, String)> = Vec::new();
     let mut selected_line_idx = 0usize;
 
-    for group in &groups {
-        let proj_badge = if group.open_count > 0 {
-            format!(" ({} open)", group.open_count)
+    for (idx, group) in groups.iter().enumerate() {
+        let is_selected = idx == app.project_picker_selected;
+        let is_active = group.name == active_proj;
+        if is_selected {
+            selected_line_idx = lines.len();
+        }
+        let cursor = if is_selected { "▸" } else { " " };
+        let active_dot = if is_active { "●" } else { " " };
+        let wt_count = group.workspaces.len();
+        let wt_word = if wt_count == 1 {
+            "worktree"
         } else {
-            String::new()
+            "worktrees"
         };
-        if let Some(first_ws) = group.workspaces.first() {
-            row_hits.push((lines.len(), first_ws.board_idx));
-        }
+        let meta = if group.open_count > 0 {
+            format!("  ({wt_count} {wt_word} • {} open)", group.open_count)
+        } else {
+            format!("  ({wt_count} {wt_word})")
+        };
+        let rel = app::format_relative_time(&group.updated_at);
+        let ts_tag = if rel.is_empty() {
+            String::new()
+        } else {
+            format!("  · {rel}")
+        };
+        let style = if is_selected {
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD)
+        } else if is_active {
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::White)
+        };
+        row_hits.push((lines.len(), group.name.clone()));
         lines.push(Line::from(vec![
-            Span::styled(
-                format!("▾ {}", group.name),
-                Style::default()
-                    .fg(Color::Magenta)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(proj_badge, Style::default().fg(Color::DarkGray)),
+            Span::styled(format!(" {cursor} {active_dot} {}", group.name), style),
+            Span::styled(meta, Style::default().fg(Color::DarkGray)),
+            Span::styled(ts_tag, Style::default().fg(Color::DarkGray)),
         ]));
-
-        for ws in &group.workspaces {
-            let is_selected = selectable_idx == app.project_picker_selected;
-            let is_active = ws.board_idx == app.active_workspace_idx;
-            let is_open_tab = app.is_worktree_open(&group.name, &ws.workspace_key);
-            if is_selected {
-                selected_line_idx = lines.len();
-            }
-            let cursor = if is_selected { "▸" } else { " " };
-            let active_dot = if is_active {
-                "●"
-            } else if is_open_tab {
-                "○"
-            } else {
-                " "
-            };
-            let open_tag = if ws.open_count > 0 {
-                format!(" ({} open)", ws.open_count)
-            } else {
-                String::new()
-            };
-            let rel = app::format_relative_time(&ws.updated_at);
-            let ts_tag = if rel.is_empty() {
-                String::new()
-            } else {
-                format!("  · {rel}")
-            };
-            let style = if is_selected {
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD)
-            } else if is_active {
-                Style::default()
-                    .fg(Color::Green)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(Color::White)
-            };
-            row_hits.push((lines.len(), ws.board_idx));
-            lines.push(Line::from(vec![
-                Span::styled(format!("  {cursor} {active_dot} {}", ws.name), style),
-                Span::styled(open_tag, Style::default().fg(Color::DarkGray)),
-                Span::styled(ts_tag, Style::default().fg(Color::DarkGray)),
-            ]));
-            selectable_idx += 1;
-        }
-        lines.push(Line::from(""));
     }
 
     if lines.is_empty() {
         lines.push(Line::from(Span::styled(
-            "No matching projects or workspaces.",
+            "No matching projects.",
             Style::default().fg(Color::DarkGray),
         )));
     } else {
@@ -620,13 +583,13 @@ fn render_project_picker(frame: &mut Frame, full: Rect, app: &mut App) {
     );
 
     let scroll = app.project_picker_scroll as usize;
-    for (line_idx, board_idx) in row_hits {
+    for (line_idx, project_name) in row_hits {
         if line_idx >= scroll {
             let rel_y = (line_idx - scroll) as u16;
             if rel_y < list_area.height {
                 app.layout.project_picker_rows.push((
                     Rect::new(list_area.x, list_area.y + rel_y, list_area.width, 1),
-                    board_idx,
+                    project_name,
                 ));
             }
         }
@@ -672,12 +635,12 @@ fn render_toolbar(frame: &mut Frame, area: Rect, app: &App) {
     } else if app.focus == Focus::Project {
         (
             " PROJECT ",
-            " Enter/Space/↓ expand worktrees • Tab next • w switch worktree • S send plan • q quit",
+            " Enter/Space/↓ switch project • Tab next • w switch worktree • S send plan • q quit",
         )
     } else if app.focus == Focus::Worktrees {
         (
             " WORKTREES ",
-            " Tab/←→ switch worktree • x close tab • p open more • Enter enter board • S send plan • q quit",
+            " ←→/Space switch worktree • Enter/↓ enter board • Tab next • p projects • S send plan • q quit",
         )
     } else if app.focus == Focus::ActionLog {
         (
