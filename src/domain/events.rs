@@ -1,10 +1,53 @@
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
+use crate::domain::question::QuestionStatus;
 use crate::domain::session::SessionStatus;
 use crate::domain::task::TaskStatus;
 
-/// Typed domain events emitted by application services.
+/// Subscription filter for scoped SSE / event bus delivery.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventScope {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+}
+
+impl EventScope {
+    pub fn matches(&self, envelope: &EventEnvelope) -> bool {
+        if let Some(ref pid) = self.project_id {
+            if envelope.project_id != *pid {
+                return false;
+            }
+        }
+        if let Some(ref sid) = self.session_id {
+            if envelope.session_id.as_deref() != Some(sid.as_str()) {
+                return false;
+            }
+        }
+        if let Some(ref tid) = self.task_id {
+            if envelope.task_id.as_deref() != Some(tid.as_str()) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Result of replaying events after a client's `Last-Event-ID` cursor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReplayResult {
+    Events(Vec<EventEnvelope>),
+    ResyncRequired {
+        oldest_available_seq: u64,
+        latest_seq: u64,
+    },
+}
+
+/// Typed domain delta events emitted by application services.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DomainEvent {
@@ -40,6 +83,18 @@ pub enum DomainEvent {
         task_id: String,
         status: TaskStatus,
     },
+    TodoUpserted {
+        project_id: String,
+        task_id: String,
+        todo_id: String,
+        title: String,
+        status: String,
+    },
+    TodoDeleted {
+        project_id: String,
+        task_id: String,
+        todo_id: String,
+    },
     QuestionAsked {
         project_id: String,
         task_id: String,
@@ -49,11 +104,19 @@ pub enum DomainEvent {
         project_id: String,
         task_id: String,
         code: String,
+        answer: String,
+        status: QuestionStatus,
     },
     QuestionDropped {
         project_id: String,
         task_id: String,
         code: String,
+    },
+    DiscussionMessageAdded {
+        project_id: String,
+        task_id: String,
+        from: String,
+        text: String,
     },
     SummaryUpdated {
         project_id: String,
@@ -67,7 +130,29 @@ pub enum DomainEvent {
     },
 }
 
-/// Sequenced event wrapper delivered over `ports::EventBus`.
+impl DomainEvent {
+    /// Canonical SSE `event:` name for this typed delta.
+    pub fn event_name(&self) -> &'static str {
+        match self {
+            Self::ProjectUpserted { .. } => "project.upserted",
+            Self::SessionAttached { .. } => "session.attached",
+            Self::SessionDetached { .. } => "session.detached",
+            Self::SessionStatusChanged { .. } => "session.state",
+            Self::SessionActiveTaskChanged { .. } => "session.active_task",
+            Self::TaskCreated { .. } | Self::TaskUpdated { .. } => "task.upserted",
+            Self::TodoUpserted { .. } => "todo.upserted",
+            Self::TodoDeleted { .. } => "todo.deleted",
+            Self::QuestionAsked { .. } => "question.upserted",
+            Self::QuestionAnswered { .. } => "question.answered",
+            Self::QuestionDropped { .. } => "question.dropped",
+            Self::DiscussionMessageAdded { .. } => "discussion.message",
+            Self::SummaryUpdated { .. } => "summary.updated",
+            Self::CheckpointRecorded { .. } => "checkpoint.added",
+        }
+    }
+}
+
+/// Sequenced event wrapper delivered over `ports::EventBus` and SSE.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EventEnvelope {
     pub seq: u64,
@@ -96,5 +181,9 @@ impl EventEnvelope {
             task_id,
             event,
         }
+    }
+
+    pub fn event_name(&self) -> &'static str {
+        self.event.event_name()
     }
 }

@@ -1,4 +1,4 @@
-use crate::domain::{DomainEvent, EventEnvelope};
+use crate::domain::{DomainEvent, EventEnvelope, EventScope, ReplayResult};
 
 /// Backend-agnostic domain event bus port.
 ///
@@ -12,4 +12,11 @@ pub trait EventBus: Send + Sync {
         task_id: Option<&str>,
         event: DomainEvent,
     ) -> EventEnvelope;
+
+    /// Most recently assigned monotonic sequence number (`0` before any event).
+    fn latest_seq(&self) -> u64;
+
+    /// Replay retained events strictly after `after_seq` matching `scope`, or signal
+    /// `ReplayResult::ResyncRequired` if `after_seq` is older than the retention window.
+    fn replay_since(&self, after_seq: u64, scope: &EventScope) -> ReplayResult;
 }
