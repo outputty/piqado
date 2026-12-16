@@ -50,13 +50,15 @@ pub struct Checkpoint {
     pub kind: String,
     pub summary: String,
     pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<BoardSnapshot>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct BoardSnapshot {
-    questions: Vec<Question>,
-    sections: Vec<Section>,
-    summary: Summary,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoardSnapshot {
+    pub questions: Vec<Question>,
+    pub sections: Vec<Section>,
+    pub summary: Summary,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -129,6 +131,90 @@ impl BoardRecord {
                 .any(|q| q.status == QuestionStatus::Final),
         }
     }
+
+    /// Resolves `(project_name, workspace_name)` from `self.workspace_dir`.
+    pub fn project_and_workspace(&self) -> (String, String) {
+        resolve_project_and_workspace(Path::new(&self.workspace_dir))
+    }
+
+    pub fn project_name(&self) -> String {
+        self.project_and_workspace().0
+    }
+
+    pub fn workspace_name(&self) -> String {
+        self.project_and_workspace().1
+    }
+}
+
+/// Resolves `(project_name, workspace_name)` from a workspace directory path.
+///
+/// - Git worktree (`.git` file pointing to `<repo>/.git/worktrees/<wt>`): project is `<repo>`,
+///   workspace is the directory name.
+/// - Git main checkout (`.git` directory): project is the directory name, workspace is the
+///   checked-out branch name from `.git/HEAD` (or `"main"`).
+/// - Non-git path containing `.worktrees/<ws>` or `worktrees/<ws>`: project is the parent before
+///   `.worktrees`/`worktrees`, workspace is `<ws>`.
+/// - Any other directory: project is the directory name, workspace is `"main"`.
+pub fn resolve_project_and_workspace(workspace_dir: &Path) -> (String, String) {
+    let dir_name = workspace_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("workspace")
+        .to_string();
+
+    let dot_git = workspace_dir.join(".git");
+    if dot_git.is_file() {
+        if let Ok(contents) = fs::read_to_string(&dot_git) {
+            if let Some(raw) = contents
+                .lines()
+                .find_map(|l| l.trim().strip_prefix("gitdir:"))
+            {
+                let gitdir_path = Path::new(raw.trim());
+                let resolved = if gitdir_path.is_absolute() {
+                    gitdir_path.to_path_buf()
+                } else {
+                    workspace_dir.join(gitdir_path)
+                };
+                // Standard layout: <main-repo>/.git/worktrees/<name>
+                for anc in resolved.ancestors() {
+                    if anc.file_name().and_then(|n| n.to_str()) == Some(".git") {
+                        if let Some(repo_name) = anc
+                            .parent()
+                            .and_then(|p| p.file_name())
+                            .and_then(|n| n.to_str())
+                        {
+                            return (repo_name.to_string(), dir_name);
+                        }
+                    }
+                }
+            }
+        }
+    } else if dot_git.is_dir() {
+        let branch = fs::read_to_string(dot_git.join("HEAD"))
+            .ok()
+            .and_then(|h| {
+                h.trim()
+                    .strip_prefix("ref: refs/heads/")
+                    .map(ToString::to_string)
+            })
+            .filter(|b| !b.is_empty())
+            .unwrap_or_else(|| "main".to_string());
+        return (dir_name, branch);
+    }
+
+    // Convention fallback for non-git paths: .../<project>/.worktrees/<ws> or .../<project>/worktrees/<ws>
+    let comps: Vec<String> = workspace_dir
+        .components()
+        .filter_map(|c| c.as_os_str().to_str().map(ToString::to_string))
+        .collect();
+    for (i, c) in comps.iter().enumerate() {
+        if (c == ".worktrees" || c == "worktrees") && i > 0 && i + 1 < comps.len() {
+            return (comps[i - 1].clone(), dir_name);
+        }
+    }
+
+    (dir_name, "main".to_string())
 }
 
 #[derive(Debug, Clone, Identifiable, Queryable, Selectable, Insertable, AsChangeset)]
@@ -373,11 +459,12 @@ fn append_checkpoint_in_tx(
         .first(conn)?;
     let next_seq = max_seq.unwrap_or(0) + 1;
     let created_at = Utc::now().to_rfc3339();
-    let snapshot_json = serde_json::to_string(&BoardSnapshot {
+    let snapshot = BoardSnapshot {
         questions: record.questions.clone(),
         sections: record.sections.clone(),
         summary: record.summary.clone(),
-    })?;
+    };
+    let snapshot_json = serde_json::to_string(&snapshot)?;
     let new_row = NewCheckpointRow {
         board_id: &record.board_id,
         seq: next_seq,
@@ -394,6 +481,7 @@ fn append_checkpoint_in_tx(
         kind: kind.to_string(),
         summary: summary.to_string(),
         created_at,
+        snapshot: Some(snapshot),
     })
 }
 
@@ -541,6 +629,7 @@ fn hydrate_records(
                 kind: c.kind,
                 summary: c.summary,
                 created_at: c.created_at,
+                snapshot: serde_json::from_str(&c.snapshot_json).ok(),
             })
             .collect();
 

@@ -194,7 +194,7 @@ async fn keyboard_and_mouse_actions_update_daemon_and_preserve_drafts_on_sse() {
         .expect("Enter should send Discussion message with image");
     assert!(matches!(
         msg_act,
-        TuiAction::AskAgent { ref images, .. } if images.len() == 1 && images[0].mime_type == "image/png"
+        TuiAction::Steer { ref images, .. } if images.len() == 1 && images[0].mime_type == "image/png"
     ));
     execute_action(&client, msg_act).await.unwrap();
 
@@ -205,7 +205,7 @@ async fn keyboard_and_mouse_actions_update_daemon_and_preserve_drafts_on_sse() {
             .unwrap(),
     )
     .unwrap();
-    let last_msg = boards_img[0].questions[0].thread.last().unwrap();
+    let last_msg = boards_img[0].summary.thread.last().unwrap();
     assert_eq!(last_msg.text, "check this mockup");
     assert_eq!(last_msg.images.len(), 1);
     assert_eq!(last_msg.images[0].mime_type, "image/png");
@@ -253,9 +253,21 @@ async fn keyboard_and_mouse_actions_update_daemon_and_preserve_drafts_on_sse() {
     kb_app.apply_boards(boards_cp);
     kb_app.focus = piqado::tui::app::Focus::ActionLog;
     kb_app.selected_checkpoint = 0; // checkpoint #1 (initial pre-edit state)
+    assert!(
+        kb_app
+            .handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE))
+            .is_none(),
+        "r in ActionLog should open Revert Confirmation modal first"
+    );
+    assert_eq!(kb_app.revert_modal_seq, Some(1));
+    term.draw(|f| render(f, &mut kb_app)).unwrap();
+    assert!(kb_app.layout.revert_modal_area.is_some());
+    assert!(kb_app.layout.revert_confirm_button.is_some());
+
     let revert_act = kb_app
-        .handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE))
-        .expect("r in ActionLog should emit RevertCheckpoint");
+        .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+        .expect("Enter in Revert Confirmation modal should emit RevertCheckpoint");
+    assert_eq!(kb_app.revert_modal_seq, None);
     assert!(matches!(
         revert_act,
         TuiAction::RevertCheckpoint { seq: 1, .. }

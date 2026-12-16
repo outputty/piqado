@@ -7,7 +7,8 @@ pub fn render_mermaid(source: &str) -> Option<Vec<String>> {
 
 /// Width-aware Mermaid renderer: passes `max_width` to `mermaid_text::render_with_width`,
 /// automatically switches horizontal `LR`/`RL` flowcharts to vertical `TD` when they still
-/// exceed `max_width`, and trims any remaining overflowing line so terminal line-wrapping
+/// exceed `max_width`, normalizes vertical node label parity for straight arrows, centers the
+/// diagram inside `max_width`, and trims any remaining overflowing line so terminal line-wrapping
 /// never shatters box-drawing alignment.
 pub fn render_mermaid_with_width(source: &str, max_width: Option<usize>) -> Option<Vec<String>> {
     let mut rendered = mermaid_text::render_with_width(source, max_width).ok()?;
@@ -38,12 +39,79 @@ pub fn render_mermaid_with_width(source: &str, max_width: Option<usize>) -> Opti
             _ => l.to_owned(),
         })
         .collect();
-    let lines = compact_vertical_connectors(raw_lines);
+    let straightened = straighten_vertical_jogs(raw_lines);
+    let compacted = compact_vertical_connectors(straightened);
+    let lines = match max_width {
+        Some(limit) if limit > 0 => center_diagram(compacted, limit),
+        _ => compacted,
+    };
     if lines.is_empty() {
         None
     } else {
         Some(lines)
     }
+}
+
+/// Replaces single-cell horizontal jogs (`└┐` / `┌┘`) on standalone connector lines with a straight
+/// vertical `│` aligned to the target arrowhead column below, then aligns any adjacent pure-`│`
+/// connector lines so vertical arrows stay straight instead of zig-zagging by 1 column.
+fn straighten_vertical_jogs(mut lines: Vec<String>) -> Vec<String> {
+    let is_pure_pipe = |s: &str| {
+        s.chars().any(|c| c == '│' || c == '|')
+            && s.chars().all(|c| c == ' ' || c == '│' || c == '|')
+    };
+
+    for i in 0..lines.len() {
+        let trimmed = lines[i].trim();
+        if trimmed == "└┐" || trimmed == "┌┘" {
+            let lead = lines[i].chars().take_while(|c| *c == ' ').count();
+            // `└┐` shifts right to `lead + 1`; `┌┘` shifts left to `lead`.
+            let target_col = if trimmed == "└┐" { lead + 1 } else { lead };
+            let straight = format!("{}│", " ".repeat(target_col));
+            lines[i] = straight.clone();
+            // Align any immediately preceding pure-vertical pipe line to the same column.
+            let mut k = i;
+            while k > 0 && is_pure_pipe(&lines[k - 1]) {
+                lines[k - 1] = straight.clone();
+                k -= 1;
+            }
+        }
+    }
+    lines
+}
+
+/// Centers a diagram block horizontally within `max_width` after stripping any common left margin.
+fn center_diagram(lines: Vec<String>, max_width: usize) -> Vec<String> {
+    let min_indent = lines
+        .iter()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| l.chars().take_while(|c| *c == ' ').count())
+        .min()
+        .unwrap_or(0);
+    let stripped: Vec<String> = lines
+        .into_iter()
+        .map(|l| l.chars().skip(min_indent).collect::<String>())
+        .collect();
+    let widest = stripped
+        .iter()
+        .map(|l| l.trim_end().chars().count())
+        .max()
+        .unwrap_or(0);
+    let pad = max_width.saturating_sub(widest) / 2;
+    if pad == 0 {
+        return stripped;
+    }
+    let prefix = " ".repeat(pad);
+    stripped
+        .into_iter()
+        .map(|l| {
+            if l.trim().is_empty() {
+                String::new()
+            } else {
+                format!("{prefix}{l}")
+            }
+        })
+        .collect()
 }
 
 /// Collapses runs of identical pure-vertical connector lines (containing only spaces and `│`/`|`)

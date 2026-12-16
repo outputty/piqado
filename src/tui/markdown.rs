@@ -37,16 +37,14 @@ pub fn highlight_code(code: &str, lang: Option<&str>) -> Vec<Line<'static>> {
     let mut out = Vec::new();
     for line in LinesWithEndings::from(code) {
         let ranges = h.highlight_line(line, ss).unwrap_or_default();
-        let spans: Vec<Span<'static>> = ranges
-            .into_iter()
-            .map(|(style, text)| {
-                let fg = Color::Rgb(style.foreground.r, style.foreground.g, style.foreground.b);
-                Span::styled(
-                    text.trim_end_matches('\n').to_string(),
-                    Style::default().fg(fg),
-                )
-            })
-            .collect();
+        let mut spans: Vec<Span<'static>> = vec![Span::raw("  ")];
+        spans.extend(ranges.into_iter().map(|(style, text)| {
+            let fg = Color::Rgb(style.foreground.r, style.foreground.g, style.foreground.b);
+            Span::styled(
+                text.trim_end_matches('\n').to_string(),
+                Style::default().fg(fg),
+            )
+        }));
         out.push(Line::from(spans));
     }
     if out.is_empty() {
@@ -99,20 +97,33 @@ pub fn render_markdown_with_width(
         }
         if in_fence && trimmed.starts_with("```") {
             in_fence = false;
+            let needs_top_pad = lines
+                .last()
+                .is_some_and(|l| !l.spans.is_empty() && !l.to_string().trim().is_empty());
             if fence_lang == "mermaid" && !show_raw_mermaid {
-                if let Some(diagram) = render_mermaid_with_width(&fence_buf, max_width) {
-                    lines.extend(
-                        diagram
-                            .into_iter()
-                            .map(|l| Line::from(Span::styled(l, Style::default().fg(Color::Cyan)))),
-                    );
+                let diagram_w = max_width.map(|w| w.saturating_sub(2).max(1));
+                if let Some(diagram) = render_mermaid_with_width(&fence_buf, diagram_w) {
+                    if needs_top_pad {
+                        lines.push(Line::from(""));
+                    }
+                    lines.extend(diagram.into_iter().map(|l| {
+                        Line::from(Span::styled(
+                            format!(" {l}"),
+                            Style::default().fg(Color::Cyan),
+                        ))
+                    }));
+                    lines.push(Line::from(""));
                     fence_buf.clear();
                     fence_lang.clear();
                     continue;
                 }
             }
+            if needs_top_pad {
+                lines.push(Line::from(""));
+            }
             let lang_opt = (!fence_lang.is_empty()).then_some(fence_lang.as_str());
             lines.extend(highlight_code(&fence_buf, lang_opt));
+            lines.push(Line::from(""));
             fence_buf.clear();
             fence_lang.clear();
             continue;

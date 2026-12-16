@@ -5,10 +5,10 @@ use ratatui::widgets::{Block, Borders, Clear, Padding};
 use ratatui::Frame;
 
 use crate::board::{MessageFrom, QuestionBoard};
-use crate::tui::app::{ActivePage, App};
+use crate::tui::app::App;
 use crate::tui::{centered_rect, render_composer, render_scrollable_lines};
 
-/// Renders the distinct floating Discussion window (opened on `i`, closed on `Esc`)
+/// Renders the distinct floating worktree-level Discussion window (opened on `i`, closed on `Esc`)
 /// that drives the active worktree with messages and drag-and-drop image attachments.
 pub fn render_discussion_window(
     frame: &mut Frame,
@@ -25,23 +25,15 @@ pub fn render_discussion_window(
 
     frame.render_widget(Clear, win);
 
-    let (context_label, rounds, placeholder) = match &app.active_page {
-        ActivePage::Summary => (
-            "Worktree Steering".to_string(),
-            board.summary_rounds(),
-            "No messages yet. Type below or drop an image to steer the worktree.",
-        ),
-        ActivePage::Section(sec) => (
-            format!("§ {sec}"),
-            board.section_rounds(sec).unwrap_or_default(),
-            "No messages yet. Type below or drop an image to discuss this section.",
-        ),
-        ActivePage::Question(code) => (
-            code.clone(),
-            board.rounds_of(code).unwrap_or_default(),
-            "No messages yet. Type below or drop an image to discuss this question.",
-        ),
-    };
+    let (context_label, ws_key) = app
+        .current_board()
+        .map(|b| {
+            let (proj, ws) = b.project_and_workspace();
+            (format!("{proj}/{ws}"), b.workspace_key.clone())
+        })
+        .unwrap_or_else(|| ("Worktree".to_string(), "ws".to_string()));
+    let rounds = board.summary_rounds();
+    let placeholder = "No messages yet. Type below or drop an image to steer this worktree.";
 
     let title = format!(" Discussion — {context_label}  [Esc close] ");
     let block = Block::default()
@@ -60,11 +52,7 @@ pub fn render_discussion_window(
     let mut disc_lines: Vec<Line<'static>> = Vec::new();
     let mut round_offsets: Vec<(usize, String)> = Vec::new();
     let mut choice_offsets: Vec<(usize, usize, String, u16, u16)> = Vec::new();
-    let prefix_key = match &app.active_page {
-        ActivePage::Summary => "sum".to_string(),
-        ActivePage::Section(s) => format!("s:{s}"),
-        ActivePage::Question(c) => format!("q:{c}"),
-    };
+    let prefix_key = format!("ws:{ws_key}");
 
     for round in &rounds {
         let r_key = format!("{prefix_key}:r{}", round.number);
