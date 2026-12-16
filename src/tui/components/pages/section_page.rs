@@ -6,8 +6,8 @@ use ratatui::Frame;
 
 use crate::board::{QuestionBoard, QuestionStatus};
 use crate::tui::app::{App, Focus};
+use crate::tui::components::ui::{push_blank_if_needed, render_scrollable_body};
 use crate::tui::markdown::render_markdown_with_width;
-use crate::tui::{push_blank_if_needed, render_scrollable_body};
 
 pub fn render_section_page(
     frame: &mut Frame,

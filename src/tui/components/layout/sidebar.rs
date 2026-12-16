@@ -6,7 +6,7 @@ use ratatui::Frame;
 
 use crate::board::QuestionStatus;
 use crate::tui::app::{ActivePage, App, Focus, SidebarItem};
-use crate::tui::render_scrollable_lines;
+use crate::tui::components::ui::render_scrollable_lines;
 
 pub fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut App) {
     app.layout.sidebar_area = area;
