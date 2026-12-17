@@ -343,6 +343,8 @@ fn v2_delta_patching_task_switching_and_readonly_mutation_guard() {
             todo_id: "td-live".into(),
             title: "Wire SSE deltas".into(),
             status: "in_progress".into(),
+            steered_by_user: false,
+            plan: None,
         },
     );
     app.apply_v2_delta(&upsert_env);
@@ -361,6 +363,8 @@ fn v2_delta_patching_task_switching_and_readonly_mutation_guard() {
             todo_id: "td-live".into(),
             title: "Wire SSE deltas".into(),
             status: "completed".into(),
+            steered_by_user: false,
+            plan: None,
         },
     );
     app.apply_v2_delta(&done_env);

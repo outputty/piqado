@@ -110,6 +110,12 @@ pub enum TuiAction {
     SendPlan {
         workspace_dir: PathBuf,
     },
+    UpdateTodo {
+        todo_id: String,
+        status: Option<crate::domain::TodoStatus>,
+        plan: Option<String>,
+        steered_by_user: Option<bool>,
+    },
     CopyText(String),
     OpenUrl(String),
     Quit,
@@ -209,6 +215,8 @@ pub struct V2SessionState {
     pub tasks: Vec<Task>,
     pub todos: Vec<TodoItem>,
     pub last_seq: u64,
+    pub selected_todo: usize,
+    pub collapse_steps: bool,
     pub todos_scroll: ScrollState,
 }
 
@@ -1515,6 +1523,9 @@ impl App {
         if self.modal.is_project_picker() {
             return self.handle_project_picker_key(key);
         }
+        if self.modal.is_todo_detail() {
+            return self.handle_todo_detail_modal_key(key);
+        }
 
         match &self.mode {
             InputMode::Compose(_) => match key.code {
@@ -1693,6 +1704,15 @@ impl App {
             KeyCode::Char('t') => {
                 self.set_active_page(ActivePage::Todos);
             }
+            KeyCode::Char('s') if self.active_page == ActivePage::Todos => {
+                self.v2.collapse_steps = !self.v2.collapse_steps;
+                self.v2.selected_todo = 0;
+            }
+            KeyCode::Char('e')
+                if self.active_page == ActivePage::Todos && self.focus == Focus::Question =>
+            {
+                self.open_selected_todo_modal(true);
+            }
             KeyCode::Char('i') | KeyCode::Char('/') => {
                 if self.is_readonly() {
                     self.status_message = Some("Read-only session (agent disconnected)".into());
@@ -1773,6 +1793,8 @@ impl App {
                     self.open_project_picker();
                 } else if self.focus == Focus::Worktrees {
                     self.shift_workspace_in_project(1);
+                } else if self.active_page == ActivePage::Todos && self.focus == Focus::Question {
+                    return self.cycle_selected_todo_status();
                 } else if matches!(self.active_page, ActivePage::Question(_)) {
                     return self.toggle_and_persist_option(self.focused_option);
                 }
@@ -1795,6 +1817,10 @@ impl App {
                     return self.toggle_and_persist_option(self.focused_option);
                 }
                 Focus::Question => {
+                    if self.active_page == ActivePage::Todos {
+                        self.open_selected_todo_modal(false);
+                        return None;
+                    }
                     return self.answer_or_submit_focused();
                 }
                 Focus::ActionLog => {
@@ -1848,7 +1874,16 @@ impl App {
                         self.selected_checkpoint = (self.selected_checkpoint + 1) % count;
                     }
                 }
-                Focus::Question => self.scroll_by(1),
+                Focus::Question => {
+                    if self.active_page == ActivePage::Todos {
+                        let count = self.visible_todo_ids().len();
+                        if count > 0 {
+                            self.v2.selected_todo = (self.v2.selected_todo + 1) % count;
+                        }
+                    } else {
+                        self.scroll_by(1);
+                    }
+                }
             },
             KeyCode::Up | KeyCode::Char('k') => match self.focus {
                 Focus::Project | Focus::Worktrees => {}
@@ -1869,7 +1904,16 @@ impl App {
                         self.selected_checkpoint = (self.selected_checkpoint + count - 1) % count;
                     }
                 }
-                Focus::Question => self.scroll_by(-1),
+                Focus::Question => {
+                    if self.active_page == ActivePage::Todos {
+                        let count = self.visible_todo_ids().len();
+                        if count > 0 {
+                            self.v2.selected_todo = (self.v2.selected_todo + count - 1) % count;
+                        }
+                    } else {
+                        self.scroll_by(-1);
+                    }
+                }
             },
             KeyCode::Char(c) if ('1'..='9').contains(&c) => {
                 let idx = (c as usize) - ('1' as usize);
@@ -2584,11 +2628,176 @@ impl App {
             | TuiAction::PickDiscussionChoice { .. }
             | TuiAction::ArchiveBoard { .. }
             | TuiAction::RevertCheckpoint { .. }
-            | TuiAction::SendPlan { .. } => {
+            | TuiAction::SendPlan { .. }
+            | TuiAction::UpdateTodo { .. } => {
                 self.status_message = Some("Read-only session (agent disconnected)".into());
                 None
             }
         }
+    }
+
+    fn visible_todo_ids(&self) -> Vec<String> {
+        crate::tui::components::pages::todos_page::flatten_todo_tree(&self.v2.todos)
+            .into_iter()
+            .filter(|(_, item)| !self.v2.collapse_steps || !item.kind.is_runtime_step())
+            .map(|(_, item)| item.id.clone())
+            .collect()
+    }
+
+    fn open_selected_todo_modal(&mut self, editing_plan: bool) {
+        if editing_plan && self.is_readonly() {
+            self.status_message = Some("Read-only session (agent disconnected)".into());
+            return;
+        }
+        let ids = self.visible_todo_ids();
+        if ids.is_empty() {
+            return;
+        }
+        let idx = self.v2.selected_todo.min(ids.len() - 1);
+        let todo_id = ids[idx].clone();
+        if editing_plan {
+            let initial_plan = self
+                .v2
+                .todos
+                .iter()
+                .find(|t| t.id == todo_id)
+                .and_then(|t| t.plan.clone())
+                .unwrap_or_default();
+            let draft_key = format!("todo_plan:{todo_id}");
+            let lines: Vec<String> = if initial_plan.is_empty() {
+                vec![String::new()]
+            } else {
+                initial_plan.lines().map(ToString::to_string).collect()
+            };
+            self.drafts.insert(draft_key, TextArea::new(lines));
+        }
+        self.modal = ActiveModal::TodoDetail(
+            crate::tui::components::modals::TodoDetailModalState::new(todo_id, editing_plan),
+        );
+    }
+
+    fn handle_todo_detail_modal_key(&mut self, key: KeyEvent) -> Option<TuiAction> {
+        let (todo_id, editing_plan) = match &self.modal {
+            ActiveModal::TodoDetail(st) => (st.todo_id.clone(), st.editing_plan),
+            _ => return None,
+        };
+        if editing_plan {
+            let draft_key = format!("todo_plan:{todo_id}");
+            match key.code {
+                KeyCode::Esc => {
+                    if let ActiveModal::TodoDetail(st) = &mut self.modal {
+                        st.editing_plan = false;
+                    }
+                    None
+                }
+                KeyCode::Enter
+                    if key.modifiers.contains(KeyModifiers::SHIFT)
+                        || key.modifiers.contains(KeyModifiers::ALT) =>
+                {
+                    let ta = self.drafts.entry(draft_key).or_default();
+                    ta.insert_newline();
+                    None
+                }
+                KeyCode::Enter => {
+                    let text = self
+                        .drafts
+                        .get(&draft_key)
+                        .map(|ta| ta.lines().join("\n"))
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string();
+                    if let Some(item) = self.v2.todos.iter_mut().find(|t| t.id == todo_id) {
+                        item.plan = if text.is_empty() {
+                            None
+                        } else {
+                            Some(text.clone())
+                        };
+                        item.steered_by_user = true;
+                    }
+                    if let ActiveModal::TodoDetail(st) = &mut self.modal {
+                        st.editing_plan = false;
+                    }
+                    self.status_message = Some(format!("Steered plan for todo #{todo_id}"));
+                    Some(TuiAction::UpdateTodo {
+                        todo_id,
+                        status: None,
+                        plan: Some(text),
+                        steered_by_user: Some(true),
+                    })
+                }
+                _ => {
+                    let ta = self.drafts.entry(draft_key).or_default();
+                    ta.input(key);
+                    None
+                }
+            }
+        } else {
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter => {
+                    self.modal = ActiveModal::None;
+                    None
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.modal.scroll_by(1);
+                    None
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.modal.scroll_by(-1);
+                    None
+                }
+                KeyCode::PageDown => {
+                    self.modal.scroll_by(6);
+                    None
+                }
+                KeyCode::PageUp => {
+                    self.modal.scroll_by(-6);
+                    None
+                }
+                KeyCode::Char('e') => {
+                    self.open_selected_todo_modal(true);
+                    None
+                }
+                KeyCode::Char(' ') => self.cycle_selected_todo_status(),
+                _ => None,
+            }
+        }
+    }
+
+    fn cycle_selected_todo_status(&mut self) -> Option<TuiAction> {
+        if self.is_readonly() {
+            self.status_message = Some("Read-only session (agent disconnected)".into());
+            return None;
+        }
+        let ordered_ids = self.visible_todo_ids();
+        if ordered_ids.is_empty() {
+            return None;
+        }
+        let idx = self.v2.selected_todo.min(ordered_ids.len() - 1);
+        let todo_id = ordered_ids[idx].clone();
+        let next_status = self
+            .v2
+            .todos
+            .iter_mut()
+            .find(|t| t.id == todo_id)
+            .map(|t| {
+                let next = match t.status {
+                    crate::domain::TodoStatus::Pending => crate::domain::TodoStatus::InProgress,
+                    crate::domain::TodoStatus::InProgress => crate::domain::TodoStatus::Completed,
+                    crate::domain::TodoStatus::Completed
+                    | crate::domain::TodoStatus::Blocked
+                    | crate::domain::TodoStatus::Cancelled => crate::domain::TodoStatus::Pending,
+                };
+                t.status = next;
+                t.steered_by_user = true;
+                next
+            })?;
+        self.status_message = Some(format!("Todo {todo_id} -> {}", next_status.as_str()));
+        Some(TuiAction::UpdateTodo {
+            todo_id,
+            status: Some(next_status),
+            plan: None,
+            steered_by_user: Some(true),
+        })
     }
 
     /// Bootstrap v2 reactive state from `session.snapshot` / `task.snapshot` without polling `board.list`.
@@ -2805,11 +3014,17 @@ impl App {
                 todo_id,
                 title,
                 status,
+                steered_by_user,
+                plan,
             } => {
                 let parsed_status = TodoStatus::parse(status).unwrap_or(TodoStatus::Pending);
                 if let Some(existing) = self.v2.todos.iter_mut().find(|t| t.id == *todo_id) {
                     existing.subject = title.clone();
                     existing.status = parsed_status;
+                    existing.steered_by_user = *steered_by_user;
+                    if plan.is_some() {
+                        existing.plan = plan.clone();
+                    }
                     existing.updated_at = envelope.occurred_at.clone();
                 } else if self
                     .v2
@@ -2821,6 +3036,8 @@ impl App {
                         TodoItem::new(todo_id, project_id, task_id, TodoKind::Step, title)
                     {
                         item.status = parsed_status;
+                        item.steered_by_user = *steered_by_user;
+                        item.plan = plan.clone();
                         item.updated_at = envelope.occurred_at.clone();
                         self.v2.todos.push(item);
                     }

@@ -1,0 +1,5 @@
+ALTER TABLE v2_todos ADD COLUMN description TEXT;
+ALTER TABLE v2_todos ADD COLUMN active_form TEXT;
+ALTER TABLE v2_todos ADD COLUMN owner TEXT;
+ALTER TABLE v2_todos ADD COLUMN steered_by_user INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE v2_todos ADD COLUMN metadata_json TEXT;

@@ -180,6 +180,7 @@ async fn sync_provider_pull_push_idempotent_mapping_and_etag_conflicts() {
             blocked_reason: None,
             pr_url: None,
             external: None,
+            ..Default::default()
         })
         .unwrap();
 

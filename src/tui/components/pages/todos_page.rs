@@ -32,7 +32,28 @@ pub fn render_todos_page(frame: &mut Frame, area: Rect, app: &mut App) {
         .as_ref()
         .map(|t| format!(" — {} ", t.title))
         .unwrap_or_default();
-    let title = format!(" Todos ({done_count}/{total_count}){task_label}");
+    let hidden_steps = if app.v2.collapse_steps {
+        app.v2
+            .todos
+            .iter()
+            .filter(|t| t.kind.is_runtime_step())
+            .count()
+    } else {
+        0
+    };
+    let steps_badge = if app.v2.collapse_steps {
+        format!(" [▸ {hidden_steps} steps] ")
+    } else {
+        " [▾ steps] ".to_string()
+    };
+    let hint = if app.is_readonly() {
+        " [read-only] "
+    } else if !app.v2.todos.is_empty() {
+        " — ↑↓ · Enter detail · e plan · Space toggle · s steps "
+    } else {
+        ""
+    };
+    let title = format!(" Todos ({done_count}/{total_count}){task_label}{steps_badge}{hint}");
     let block = Block::default()
         .title(title)
         .borders(Borders::ALL)
@@ -50,11 +71,16 @@ pub fn render_todos_page(frame: &mut Frame, area: Rect, app: &mut App) {
             Style::default().fg(Color::DarkGray),
         )));
     } else {
-        let ordered = flatten_todo_tree(&app.v2.todos);
+        let ordered: Vec<(usize, &TodoItem)> = flatten_todo_tree(&app.v2.todos)
+            .into_iter()
+            .filter(|(_, item)| !app.v2.collapse_steps || !item.kind.is_runtime_step())
+            .collect();
         let by_id: HashMap<&str, &TodoItem> =
             app.v2.todos.iter().map(|t| (t.id.as_str(), t)).collect();
+        let selected_idx = app.v2.selected_todo.min(ordered.len().saturating_sub(1));
 
-        for (depth, item) in ordered {
+        for (idx, (depth, item)) in ordered.into_iter().enumerate() {
+            let is_selected = app.focus == Focus::Question && idx == selected_idx;
             let indent = "  ".repeat(depth);
             let is_blocked = item.status == TodoStatus::Blocked
                 || (item.status == TodoStatus::Pending
@@ -78,6 +104,12 @@ pub fn render_todos_page(frame: &mut Frame, area: Rect, app: &mut App) {
             };
 
             let mut spans = vec![
+                Span::styled(
+                    if is_selected { "▶ " } else { "  " },
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                ),
                 Span::raw(indent.clone()),
                 Span::styled(
                     format!("{icon} "),
@@ -101,6 +133,22 @@ pub fn render_todos_page(frame: &mut Frame, area: Rect, app: &mut App) {
                 ),
             ];
 
+            if item.steered_by_user {
+                spans.push(Span::styled(
+                    " [steered]",
+                    Style::default().fg(Color::Yellow),
+                ));
+            }
+            if item.status == TodoStatus::InProgress {
+                if let Some(ref af) = item.active_form {
+                    if !af.trim().is_empty() {
+                        spans.push(Span::styled(
+                            format!(" — {af}"),
+                            Style::default().fg(Color::Cyan),
+                        ));
+                    }
+                }
+            }
             if !item.blocked_by.is_empty() {
                 spans.push(Span::styled(
                     format!("  ⛓ {}", item.blocked_by.join(", ")),
@@ -187,7 +235,7 @@ pub fn render_todos_page(frame: &mut Frame, area: Rect, app: &mut App) {
     }
 }
 
-fn flatten_todo_tree(todos: &[TodoItem]) -> Vec<(usize, &TodoItem)> {
+pub fn flatten_todo_tree(todos: &[TodoItem]) -> Vec<(usize, &TodoItem)> {
     let ids: HashSet<&str> = todos.iter().map(|t| t.id.as_str()).collect();
     let mut children_map: HashMap<Option<&str>, Vec<&TodoItem>> = HashMap::new();
     for item in todos {

@@ -49,6 +49,7 @@ fn run_todo_lifecycle_suite(storage: Arc<dyn Storage>) {
             blocked_reason: None,
             pr_url: None,
             external: None,
+            ..Default::default()
         })
         .unwrap();
 
@@ -68,6 +69,7 @@ fn run_todo_lifecycle_suite(storage: Arc<dyn Storage>) {
             blocked_reason: None,
             pr_url: None,
             external: None,
+            ..Default::default()
         })
         .unwrap();
 
@@ -87,6 +89,7 @@ fn run_todo_lifecycle_suite(storage: Arc<dyn Storage>) {
             blocked_reason: None,
             pr_url: None,
             external: None,
+            ..Default::default()
         })
         .unwrap();
 
@@ -106,6 +109,7 @@ fn run_todo_lifecycle_suite(storage: Arc<dyn Storage>) {
             blocked_reason: None,
             pr_url: None,
             external: None,
+            ..Default::default()
         })
         .unwrap();
 
@@ -125,6 +129,7 @@ fn run_todo_lifecycle_suite(storage: Arc<dyn Storage>) {
             blocked_reason: Some("waiting on upstream PR".into()),
             pr_url: None,
             external: None,
+            ..Default::default()
         })
         .unwrap();
 
@@ -367,6 +372,62 @@ async fn todos_over_http_rpc_and_task_snapshot() {
     let (st, deleted) = post_rpc(&base_url, "todo.delete", json!({ "todo_id": "td-1" })).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(deleted["data"]["deleted"], true);
+
+    // Batch create with nested subtasks + steps and parity fields, then clear
+    let (st, batch) = post_rpc(
+        &base_url,
+        "todo.create_batch",
+        json!({
+            "task_id": "t1",
+            "tasks": [{
+                "id": "td-root",
+                "kind": "ticket",
+                "subject": "Migrate todos",
+                "description": "Move todo tracking into piqado",
+                "active_form": "Migrating todos",
+                "owner": "agent",
+                "subtasks": [{
+                    "id": "td-sub",
+                    "kind": "layer",
+                    "subject": "Domain parity",
+                    "steps": [{
+                        "id": "td-step",
+                        "subject": "Add columns"
+                    }]
+                }]
+            }]
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(batch["data"].as_array().unwrap().len(), 1);
+
+    let (st, listed) = post_rpc(&base_url, "todo.list", json!({ "task_id": "t1" })).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(listed["data"].as_array().unwrap().len(), 3);
+
+    let (st, steered) = post_rpc(
+        &base_url,
+        "todo.update",
+        json!({
+            "todo_id": "td-root",
+            "steered_by_user": true,
+            "plan": "User updated plan"
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(steered["data"]["steered_by_user"], true);
+    assert_eq!(
+        steered["data"]["description"],
+        "Move todo tracking into piqado"
+    );
+    assert_eq!(steered["data"]["active_form"], "Migrating todos");
+    assert_eq!(steered["data"]["owner"], "agent");
+
+    let (st, cleared) = post_rpc(&base_url, "todo.clear", json!({ "task_id": "t1" })).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(cleared["data"]["cleared"], 3);
 
     server_handle.abort();
 }

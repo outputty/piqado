@@ -53,6 +53,19 @@ pub fn render_toolbar(frame: &mut Frame, area: Rect, app: &App) {
             " ANSWERS ",
             " ↑↓ move • Space/Enter/1-9 select • n freeform • Shift+↑↓/PgUp/PgDn scroll • y copy • Esc/e close",
         ),
+        ActiveModal::TodoDetail(st) => {
+            if st.editing_plan {
+                (
+                    " STEER PLAN ",
+                    " Enter save & steer agent • Shift+Enter newline • Esc cancel",
+                )
+            } else {
+                (
+                    " TODO ",
+                    " ↑↓ scroll • e edit plan & steer • Space toggle status • Esc close",
+                )
+            }
+        }
         ActiveModal::None => {
             if app.is_composing() {
                 (

@@ -430,6 +430,76 @@ impl PiqadoMcpServer {
         }
         std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
     }
+
+    pub(crate) async fn resolve_or_create_default_task(
+        &self,
+        explicit_project: Option<&str>,
+        context: &RequestContext<RoleServer>,
+    ) -> Result<String, McpError> {
+        let ws = self.resolve_workspace(None, context).await;
+        let project_id = explicit_project
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| {
+                ws.file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("default")
+                    .to_string()
+            });
+
+        if let Ok(sessions) = self
+            .backend
+            .v2_rpc(
+                "session.list",
+                serde_json::json!({ "project_id": project_id }),
+            )
+            .await
+        {
+            if let Some(arr) = sessions.as_array() {
+                if let Some(tid) = arr
+                    .iter()
+                    .filter(|s| s.get("status").and_then(|v| v.as_str()) == Some("live"))
+                    .chain(arr.iter())
+                    .find_map(|s| s.get("active_task_id").and_then(|v| v.as_str()))
+                {
+                    return Ok(tid.to_string());
+                }
+            }
+        }
+
+        let _ = self
+            .backend
+            .v2_rpc(
+                "project.upsert",
+                serde_json::json!({
+                    "id": project_id,
+                    "name": project_id,
+                    "repo_root": ws.to_string_lossy(),
+                }),
+            )
+            .await?;
+
+        let default_task_id = format!("default-{project_id}");
+        if let Err(err) = self
+            .backend
+            .v2_rpc(
+                "task.create",
+                serde_json::json!({
+                    "project_id": project_id,
+                    "task_id": default_task_id,
+                    "title": format!("{project_id} workspace"),
+                }),
+            )
+            .await
+        {
+            if !err.message.contains("already exists") {
+                return Err(err);
+            }
+        }
+        Ok(default_task_id)
+    }
 }
 
 #[tool_handler]

@@ -3,12 +3,14 @@ pub mod discussion_modal;
 pub mod discussion_options;
 pub mod project_picker;
 pub mod revert_modal;
+pub mod todo_detail_modal;
 
 pub use answers_modal::{render_answers_modal, AnswersModalState};
 pub use discussion_modal::{render_discussion_window, DiscussionState};
 pub use discussion_options::render_discussion_options;
 pub use project_picker::{render_project_picker, ProjectPickerState};
 pub use revert_modal::{render_revert_modal, RevertModalState};
+pub use todo_detail_modal::{render_todo_detail_modal, TodoDetailModalState};
 
 /// Exclusive modal state machine (only one modal can be open at any time).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -19,6 +21,7 @@ pub enum ActiveModal {
     Discussion(DiscussionState),
     Answers(AnswersModalState),
     Revert(RevertModalState),
+    TodoDetail(TodoDetailModalState),
 }
 
 impl ActiveModal {
@@ -36,6 +39,10 @@ impl ActiveModal {
 
     pub fn is_answers(&self) -> bool {
         matches!(self, Self::Answers(_))
+    }
+
+    pub fn is_todo_detail(&self) -> bool {
+        matches!(self, Self::TodoDetail(_))
     }
 
     pub fn revert_seq(&self) -> Option<i32> {
@@ -62,6 +69,10 @@ impl ActiveModal {
                 true
             }
             Self::Revert(st) => {
+                st.scroll.scroll_by(delta);
+                true
+            }
+            Self::TodoDetail(st) => {
                 st.scroll.scroll_by(delta);
                 true
             }
