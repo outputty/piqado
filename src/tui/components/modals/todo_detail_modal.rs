@@ -4,7 +4,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Padding, Paragraph};
 use ratatui::Frame;
 
-use crate::domain::TodoStatus;
+use crate::domain::{TodoItem, TodoStatus};
 use crate::tui::app::App;
 use crate::tui::components::modals::ActiveModal;
 use crate::tui::components::ui::{centered_rect, render_scrollable, ScrollState};
@@ -12,6 +12,8 @@ use crate::tui::components::ui::{centered_rect, render_scrollable, ScrollState};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TodoDetailModalState {
     pub todo_id: String,
+    pub history: Vec<String>,
+    pub selected_child: usize,
     pub editing_plan: bool,
     pub scroll: ScrollState,
 }
@@ -20,17 +22,55 @@ impl TodoDetailModalState {
     pub fn new(todo_id: String, editing_plan: bool) -> Self {
         Self {
             todo_id,
+            history: Vec::new(),
+            selected_child: 0,
             editing_plan,
             scroll: ScrollState::default(),
         }
     }
 }
 
+/// Returns the direct children of `todo_id`, split into `(subtasks, steps)` where `steps` are
+/// runtime steps (`step`, `review`, `fix`) and `subtasks` are planned structural children.
+pub fn split_todo_children<'a>(
+    todos: &'a [TodoItem],
+    parent_id: &str,
+) -> (Vec<&'a TodoItem>, Vec<&'a TodoItem>) {
+    let mut subtasks = Vec::new();
+    let mut steps = Vec::new();
+    for item in todos {
+        if item.parent_id.as_deref() == Some(parent_id) {
+            if item.kind.is_runtime_step() {
+                steps.push(item);
+            } else {
+                subtasks.push(item);
+            }
+        }
+    }
+    (subtasks, steps)
+}
+
+/// Returns ordered direct child IDs (`subtasks` first, then `steps`) matching modal rendering.
+pub fn ordered_child_ids(todos: &[TodoItem], parent_id: &str) -> Vec<String> {
+    let (subtasks, steps) = split_todo_children(todos, parent_id);
+    subtasks
+        .into_iter()
+        .chain(steps)
+        .map(|t| t.id.clone())
+        .collect()
+}
+
 /// Renders the Todo Detail & Plan-Steer modal showing description, plan (editable with `e`),
-/// summary, syntax-highlighted `code_example` diff, dependencies, PR URL, and metadata.
+/// summary, syntax-highlighted `code_example` diff, Subtasks, Steps, dependencies, and PR URL.
 pub fn render_todo_detail_modal(frame: &mut Frame, full: Rect, app: &mut App) {
-    let (todo_id, editing_plan, mut scroll) = match &app.modal {
-        ActiveModal::TodoDetail(st) => (st.todo_id.clone(), st.editing_plan, st.scroll),
+    let (todo_id, history_len, selected_child, editing_plan, mut scroll) = match &app.modal {
+        ActiveModal::TodoDetail(st) => (
+            st.todo_id.clone(),
+            st.history.len(),
+            st.selected_child,
+            st.editing_plan,
+            st.scroll,
+        ),
         _ => return,
     };
 
@@ -38,7 +78,7 @@ pub fn render_todo_detail_modal(frame: &mut Frame, full: Rect, app: &mut App) {
         return;
     };
 
-    let win = centered_rect(80, 78, full);
+    let win = centered_rect(82, 82, full);
     frame.render_widget(Clear, win);
 
     let (status_label, status_color) = match item.status {
@@ -49,11 +89,12 @@ pub fn render_todo_detail_modal(frame: &mut Frame, full: Rect, app: &mut App) {
         TodoStatus::Cancelled => ("cancelled", Color::DarkGray),
     };
 
+    let back_badge = if history_len > 0 { "← " } else { "" };
     let title = if editing_plan {
         format!(" Edit Plan & Steer — #{} {} ", item.id, item.subject)
     } else {
         format!(
-            " Todo #{} [{}] — {} ",
+            " {back_badge}Todo #{} [{}] — {} ",
             item.id,
             item.kind.as_str(),
             item.subject
@@ -213,6 +254,129 @@ pub fn render_todo_detail_modal(frame: &mut Frame, full: Rect, app: &mut App) {
         }
     }
 
+    // Distinct Subtasks & Steps sections with interactive drill-down
+    let (subtasks, steps) = split_todo_children(&app.v2.todos, &todo_id);
+    let total_children = subtasks.len() + steps.len();
+    let clamped_sel = selected_child.min(total_children.saturating_sub(1));
+    let mut child_idx = 0usize;
+
+    let push_child_row =
+        |lines: &mut Vec<Line<'static>>, child: &TodoItem, is_sel: bool, all_todos: &[TodoItem]| {
+            let (icon, icon_color) = match child.status {
+                TodoStatus::Completed => ("✓", Color::DarkGray),
+                TodoStatus::InProgress => ("◐", Color::Green),
+                TodoStatus::Pending => ("○", Color::Yellow),
+                TodoStatus::Blocked => ("⊘", Color::Red),
+                TodoStatus::Cancelled => ("×", Color::DarkGray),
+            };
+            let grand_total = all_todos
+                .iter()
+                .filter(|t| t.parent_id.as_deref() == Some(child.id.as_str()))
+                .count();
+            let grand_done = all_todos
+                .iter()
+                .filter(|t| {
+                    t.parent_id.as_deref() == Some(child.id.as_str())
+                        && t.status == TodoStatus::Completed
+                })
+                .count();
+            let bg = if is_sel && !editing_plan {
+                Color::Rgb(35, 45, 60)
+            } else {
+                Color::Reset
+            };
+            let mut spans = vec![
+                Span::styled(
+                    if is_sel && !editing_plan {
+                        "  ▶ "
+                    } else {
+                        "    "
+                    },
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .bg(bg)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("{icon} "),
+                    Style::default()
+                        .fg(icon_color)
+                        .bg(bg)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("#{} ", child.id),
+                    Style::default().fg(Color::DarkGray).bg(bg),
+                ),
+                Span::styled(
+                    child.subject.clone(),
+                    if child.status == TodoStatus::Completed {
+                        Style::default().fg(Color::DarkGray).bg(bg)
+                    } else if child.status == TodoStatus::InProgress {
+                        Style::default()
+                            .fg(Color::Green)
+                            .bg(bg)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(Color::White).bg(bg)
+                    },
+                ),
+                Span::styled(
+                    format!(" [{}]", child.kind.as_str()),
+                    Style::default().fg(Color::DarkGray).bg(bg),
+                ),
+            ];
+            if grand_total > 0 {
+                spans.push(Span::styled(
+                    format!(" ({grand_done}/{grand_total})"),
+                    Style::default().fg(Color::Cyan).bg(bg),
+                ));
+            }
+            if child.steered_by_user {
+                spans.push(Span::styled(
+                    " [steered]",
+                    Style::default().fg(Color::Yellow).bg(bg),
+                ));
+            }
+            lines.push(Line::from(spans));
+        };
+
+    if !subtasks.is_empty() {
+        let done = subtasks
+            .iter()
+            .filter(|t| t.status == TodoStatus::Completed)
+            .count();
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            format!("Subtasks ({done}/{})", subtasks.len()),
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        )));
+        for sub in &subtasks {
+            push_child_row(&mut lines, sub, child_idx == clamped_sel, &app.v2.todos);
+            child_idx += 1;
+        }
+    }
+
+    if !steps.is_empty() {
+        let done = steps
+            .iter()
+            .filter(|t| t.status == TodoStatus::Completed)
+            .count();
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            format!("Steps ({done}/{})", steps.len()),
+            Style::default()
+                .fg(Color::Magenta)
+                .add_modifier(Modifier::BOLD),
+        )));
+        for step in &steps {
+            push_child_row(&mut lines, step, child_idx == clamped_sel, &app.v2.todos);
+            child_idx += 1;
+        }
+    }
+
     if !item.blocked_by.is_empty() || item.blocked_reason.is_some() {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
@@ -284,12 +448,24 @@ pub fn render_todo_detail_modal(frame: &mut Frame, full: Rect, app: &mut App) {
         ));
         frame.render_widget(footer, chunks[2]);
     } else {
-        let hint = if app.is_readonly() {
-            "↑↓ scroll · Esc close (read-only session)"
+        let nav_hint = if total_children > 0 && history_len > 0 {
+            "↑↓ select child · Enter open · Backspace back · PgUp/Dn scroll"
+        } else if total_children > 0 {
+            "↑↓ select child · Enter open · PgUp/Dn scroll"
+        } else if history_len > 0 {
+            "↑↓ scroll · Backspace back"
         } else {
-            "↑↓ scroll · e edit plan & steer · Space toggle status · Esc close"
+            "↑↓ scroll"
         };
-        let footer = Paragraph::new(Span::styled(hint, Style::default().fg(Color::DarkGray)));
+        let action_hint = if app.is_readonly() {
+            "Esc close (read-only)"
+        } else {
+            "e edit plan & steer · Space toggle status · Esc close"
+        };
+        let footer = Paragraph::new(Span::styled(
+            format!("{nav_hint} · {action_hint}"),
+            Style::default().fg(Color::DarkGray),
+        ));
         frame.render_widget(footer, chunks[1]);
     }
 }

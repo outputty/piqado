@@ -49,12 +49,41 @@ pub fn render_sidebar(
         ])
         .split(inner);
 
-    // 1. Tree items: ★ Summary, Sections, indented Q1/Q1a/Q1aa
+    // 1. Distinct sections:
+    //    - ★ Summary (page 1)
+    //    - ☑ Todos (page 2)
+    //    - ── ? Q&A (N open) ── (distinct Q&A section below)
     let items = app.visible_sidebar_items();
     let mut sidebar_scroll = app.sidebar_scroll();
     let mut lines = Vec::new();
-    for (row_idx, item) in items.iter().enumerate() {
-        let visible_row = (row_idx as isize) - (sidebar_scroll.offset as isize);
+    let open_qa_count = board_opt
+        .as_ref()
+        .map(|b| {
+            b.tree()
+                .iter()
+                .filter(|r| r.question.status == QuestionStatus::Open)
+                .count()
+        })
+        .unwrap_or(0);
+    let mut qa_header_emitted = false;
+    let mut visual_row = 0usize;
+
+    for item in &items {
+        if !qa_header_emitted
+            && matches!(item, SidebarItem::Section(_) | SidebarItem::Question { .. })
+        {
+            qa_header_emitted = true;
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                format!("── ? Q&A ({open_qa_count} open) ──"),
+                Style::default()
+                    .fg(Color::DarkGray)
+                    .add_modifier(Modifier::BOLD),
+            )));
+            visual_row += 2;
+        }
+
+        let visible_row = (visual_row as isize) - (sidebar_scroll.offset as isize);
         if visible_row >= 0 && (visible_row as u16) < chunks[0].height {
             let rect = Rect::new(
                 chunks[0].x,
@@ -132,6 +161,21 @@ pub fn render_sidebar(
             }
         };
         lines.push(line);
+        visual_row += 1;
+    }
+
+    if !qa_header_emitted {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "── ? Q&A (0 open) ──",
+            Style::default()
+                .fg(Color::DarkGray)
+                .add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(Span::styled(
+            "  No questions yet",
+            Style::default().fg(Color::DarkGray),
+        )));
     }
     render_scrollable(frame, chunks[0], &mut sidebar_scroll, lines);
     app.set_sidebar_scroll(sidebar_scroll);

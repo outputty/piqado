@@ -4,7 +4,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
-use crate::tui::app::{App, Focus};
+use crate::tui::app::{ActivePage, App, Focus};
 use crate::tui::components::modals::ActiveModal;
 
 pub fn render_toolbar(frame: &mut Frame, area: Rect, app: &App) {
@@ -62,7 +62,7 @@ pub fn render_toolbar(frame: &mut Frame, area: Rect, app: &App) {
             } else {
                 (
                     " TODO ",
-                    " ↑↓ scroll • e edit plan & steer • Space toggle status • Esc close",
+                    " ↑↓ select child • Enter open • Backspace back • e edit plan & steer • Space status • Esc close",
                 )
             }
         }
@@ -97,10 +97,15 @@ pub fn render_toolbar(frame: &mut Frame, area: Rect, app: &App) {
                     " ACTION LOG ",
                     " ↑↓ select checkpoint • Enter/r revert • Shift+↑↓ scroll • y/drag copy • Tab panel • i discussion • S send plan • q quit",
                 )
+            } else if app.active_page == ActivePage::Todos && app.focus == Focus::Question {
+                (
+                    " TODOS ",
+                    " ↑↓ move • →/← unwrap • E/C all • Enter open • e steer • Space status • s steps • 1 Summary • 3 Q&A • q quit",
+                )
             } else {
                 (
                     " NORMAL ",
-                    " ↑↓ move • Space/Enter select • n freeform • e details • p projects • w workspace • S send plan • i discussion • q quit",
+                    " 1 Summary • 2 Todos • 3 Q&A • ↑↓ move • Enter open • n freeform • p projects • S send plan • i discussion • q quit",
                 )
             }
         }

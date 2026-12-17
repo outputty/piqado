@@ -66,6 +66,77 @@ pub fn render_summary_page(frame: &mut Frame, area: Rect, app: &mut App, board: 
     let md_width = Some(main_inner.width.saturating_sub(1) as usize);
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut url_line_indices: Vec<(usize, String)> = Vec::new();
+
+    // Distinct Summary overview header: Active Task, Todo progress, and Q&A counts.
+    if let Some(ref task) = app.v2.active_task {
+        lines.push(Line::from(vec![
+            Span::styled("Task: ", Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                task.title.clone(),
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("  [{}]", task.status.as_str()),
+                Style::default().fg(Color::Cyan),
+            ),
+        ]));
+    }
+    let total_todos = app.v2.todos.len();
+    let done_todos = app
+        .v2
+        .todos
+        .iter()
+        .filter(|t| t.status == crate::domain::TodoStatus::Completed)
+        .count();
+    let active_todos = app
+        .v2
+        .todos
+        .iter()
+        .filter(|t| t.status == crate::domain::TodoStatus::InProgress)
+        .count();
+    let open_q = board
+        .tree()
+        .iter()
+        .filter(|r| r.question.status == crate::board::QuestionStatus::Open)
+        .count();
+    let final_q = board
+        .tree()
+        .iter()
+        .filter(|r| r.question.status == crate::board::QuestionStatus::Final)
+        .count();
+    lines.push(Line::from(vec![
+        Span::styled("Todos: ", Style::default().fg(Color::DarkGray)),
+        Span::styled(
+            format!("{done_todos}/{total_todos} done"),
+            Style::default().fg(Color::Green),
+        ),
+        Span::styled(
+            format!(" ({active_todos} active)"),
+            Style::default().fg(Color::Yellow),
+        ),
+        Span::styled("   Q&A: ", Style::default().fg(Color::DarkGray)),
+        Span::styled(
+            format!("{open_q} open"),
+            Style::default().fg(if open_q > 0 {
+                Color::Yellow
+            } else {
+                Color::DarkGray
+            }),
+        ),
+        Span::styled(
+            format!(" · {final_q} answered"),
+            Style::default().fg(Color::DarkGray),
+        ),
+    ]));
+    let rule_w = main_inner.width.saturating_sub(2).max(1) as usize;
+    lines.push(Line::from(Span::styled(
+        "─".repeat(rule_w),
+        Style::default().fg(Color::DarkGray),
+    )));
+    lines.push(Line::from(""));
+
     if let Some(ref tickets) = summary.tickets {
         for (idx, ticket) in tickets.iter().enumerate() {
             if idx > 0 {

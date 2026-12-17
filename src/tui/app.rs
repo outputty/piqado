@@ -217,6 +217,7 @@ pub struct V2SessionState {
     pub last_seq: u64,
     pub selected_todo: usize,
     pub collapse_steps: bool,
+    pub expanded_todos: HashSet<String>,
     pub todos_scroll: ScrollState,
 }
 
@@ -1187,10 +1188,7 @@ impl App {
     }
 
     pub fn visible_sidebar_items(&self) -> Vec<SidebarItem> {
-        let mut items = vec![SidebarItem::Summary];
-        if !self.v2.todos.is_empty() || self.active_page == ActivePage::Todos {
-            items.push(SidebarItem::Todos);
-        }
+        let mut items = vec![SidebarItem::Summary, SidebarItem::Todos];
         let Some(record) = self.current_board() else {
             return items;
         };
@@ -1701,11 +1699,43 @@ impl App {
             KeyCode::Char('p') => {
                 self.open_project_picker();
             }
-            KeyCode::Char('t') => {
+            KeyCode::Char('1') => {
+                self.set_active_page(ActivePage::Summary);
+                self.focus = Focus::Question;
+            }
+            KeyCode::Char('2') | KeyCode::Char('t') => {
                 self.set_active_page(ActivePage::Todos);
+                self.focus = Focus::Question;
+            }
+            KeyCode::Char('3') => {
+                let first_qa = self
+                    .visible_sidebar_items()
+                    .into_iter()
+                    .find(|i| matches!(i, SidebarItem::Section(_) | SidebarItem::Question { .. }));
+                if let Some(item) = first_qa {
+                    match item {
+                        SidebarItem::Section(s) => self.set_active_page(ActivePage::Section(s)),
+                        SidebarItem::Question { code, .. } => {
+                            self.set_active_page(ActivePage::Question(code))
+                        }
+                        _ => {}
+                    }
+                    self.focus = Focus::Sidebar;
+                }
             }
             KeyCode::Char('s') if self.active_page == ActivePage::Todos => {
                 self.v2.collapse_steps = !self.v2.collapse_steps;
+                self.v2.selected_todo = 0;
+            }
+            KeyCode::Char('E')
+                if self.active_page == ActivePage::Todos && self.focus == Focus::Question =>
+            {
+                self.v2.expanded_todos = self.v2.todos.iter().map(|t| t.id.clone()).collect();
+            }
+            KeyCode::Char('C')
+                if self.active_page == ActivePage::Todos && self.focus == Focus::Question =>
+            {
+                self.v2.expanded_todos.clear();
                 self.v2.selected_todo = 0;
             }
             KeyCode::Char('e')
@@ -1773,6 +1803,16 @@ impl App {
                 } else if self.zoomed {
                     self.zoomed = false;
                 }
+            }
+            KeyCode::Left
+                if self.active_page == ActivePage::Todos && self.focus == Focus::Question =>
+            {
+                self.collapse_or_parent_selected_todo();
+            }
+            KeyCode::Right | KeyCode::Char('l')
+                if self.active_page == ActivePage::Todos && self.focus == Focus::Question =>
+            {
+                self.expand_selected_todo();
             }
             KeyCode::Left => {
                 if self.focus == Focus::Worktrees {
@@ -2637,24 +2677,66 @@ impl App {
     }
 
     fn visible_todo_ids(&self) -> Vec<String> {
-        crate::tui::components::pages::todos_page::flatten_todo_tree(&self.v2.todos)
-            .into_iter()
-            .filter(|(_, item)| !self.v2.collapse_steps || !item.kind.is_runtime_step())
-            .map(|(_, item)| item.id.clone())
-            .collect()
+        crate::tui::components::pages::todos_page::visible_todo_rows(
+            &self.v2.todos,
+            &self.v2.expanded_todos,
+            self.v2.collapse_steps,
+        )
+        .into_iter()
+        .map(|row| row.item.id.clone())
+        .collect()
     }
 
-    fn open_selected_todo_modal(&mut self, editing_plan: bool) {
+    fn expand_selected_todo(&mut self) {
+        let rows = crate::tui::components::pages::todos_page::visible_todo_rows(
+            &self.v2.todos,
+            &self.v2.expanded_todos,
+            self.v2.collapse_steps,
+        );
+        if rows.is_empty() {
+            return;
+        }
+        let idx = self.v2.selected_todo.min(rows.len() - 1);
+        let id = rows[idx].item.id.clone();
+        let has_children = rows[idx].has_children;
+        let is_expanded = rows[idx].is_expanded;
+        if has_children && !is_expanded {
+            self.v2.expanded_todos.insert(id);
+        } else if has_children && is_expanded && idx + 1 < rows.len() {
+            self.v2.selected_todo = idx + 1;
+        }
+    }
+
+    fn collapse_or_parent_selected_todo(&mut self) {
+        let rows = crate::tui::components::pages::todos_page::visible_todo_rows(
+            &self.v2.todos,
+            &self.v2.expanded_todos,
+            self.v2.collapse_steps,
+        );
+        if rows.is_empty() {
+            self.focus = Focus::Sidebar;
+            return;
+        }
+        let idx = self.v2.selected_todo.min(rows.len() - 1);
+        let id = rows[idx].item.id.clone();
+        let parent_id = rows[idx].item.parent_id.clone();
+        let is_expanded = rows[idx].is_expanded;
+        if is_expanded {
+            self.v2.expanded_todos.remove(&id);
+        } else if let Some(pid) = parent_id {
+            if let Some(pidx) = rows.iter().position(|r| r.item.id == pid) {
+                self.v2.selected_todo = pidx;
+            }
+        } else {
+            self.focus = Focus::Sidebar;
+        }
+    }
+
+    fn open_todo_modal_by_id(&mut self, todo_id: String, editing_plan: bool) {
         if editing_plan && self.is_readonly() {
             self.status_message = Some("Read-only session (agent disconnected)".into());
             return;
         }
-        let ids = self.visible_todo_ids();
-        if ids.is_empty() {
-            return;
-        }
-        let idx = self.v2.selected_todo.min(ids.len() - 1);
-        let todo_id = ids[idx].clone();
         if editing_plan {
             let initial_plan = self
                 .v2
@@ -2674,6 +2756,16 @@ impl App {
         self.modal = ActiveModal::TodoDetail(
             crate::tui::components::modals::TodoDetailModalState::new(todo_id, editing_plan),
         );
+    }
+
+    fn open_selected_todo_modal(&mut self, editing_plan: bool) {
+        let ids = self.visible_todo_ids();
+        if ids.is_empty() {
+            return;
+        }
+        let idx = self.v2.selected_todo.min(ids.len() - 1);
+        let todo_id = ids[idx].clone();
+        self.open_todo_modal_by_id(todo_id, editing_plan);
     }
 
     fn handle_todo_detail_modal_key(&mut self, key: KeyEvent) -> Option<TuiAction> {
@@ -2732,17 +2824,57 @@ impl App {
                 }
             }
         } else {
+            let child_ids = crate::tui::components::modals::todo_detail_modal::ordered_child_ids(
+                &self.v2.todos,
+                &todo_id,
+            );
             match key.code {
-                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter => {
+                KeyCode::Esc | KeyCode::Char('q') => {
                     self.modal = ActiveModal::None;
                     None
                 }
+                KeyCode::Backspace | KeyCode::Left => {
+                    if let ActiveModal::TodoDetail(st) = &mut self.modal {
+                        if let Some(prev_id) = st.history.pop() {
+                            st.todo_id = prev_id;
+                            st.selected_child = 0;
+                            st.scroll = ScrollState::default();
+                        }
+                    }
+                    None
+                }
+                KeyCode::Enter => {
+                    if child_ids.is_empty() {
+                        self.modal = ActiveModal::None;
+                    } else if let ActiveModal::TodoDetail(st) = &mut self.modal {
+                        let idx = st.selected_child.min(child_ids.len() - 1);
+                        let next_id = child_ids[idx].clone();
+                        st.history.push(st.todo_id.clone());
+                        st.todo_id = next_id;
+                        st.selected_child = 0;
+                        st.scroll = ScrollState::default();
+                    }
+                    None
+                }
                 KeyCode::Down | KeyCode::Char('j') => {
-                    self.modal.scroll_by(1);
+                    if !child_ids.is_empty() {
+                        if let ActiveModal::TodoDetail(st) = &mut self.modal {
+                            st.selected_child = (st.selected_child + 1) % child_ids.len();
+                        }
+                    } else {
+                        self.modal.scroll_by(1);
+                    }
                     None
                 }
                 KeyCode::Up | KeyCode::Char('k') => {
-                    self.modal.scroll_by(-1);
+                    if !child_ids.is_empty() {
+                        if let ActiveModal::TodoDetail(st) = &mut self.modal {
+                            st.selected_child =
+                                (st.selected_child + child_ids.len() - 1) % child_ids.len();
+                        }
+                    } else {
+                        self.modal.scroll_by(-1);
+                    }
                     None
                 }
                 KeyCode::PageDown => {
@@ -2754,26 +2886,50 @@ impl App {
                     None
                 }
                 KeyCode::Char('e') => {
-                    self.open_selected_todo_modal(true);
+                    if self.is_readonly() {
+                        self.status_message = Some("Read-only session (agent disconnected)".into());
+                        return None;
+                    }
+                    let initial_plan = self
+                        .v2
+                        .todos
+                        .iter()
+                        .find(|t| t.id == todo_id)
+                        .and_then(|t| t.plan.clone())
+                        .unwrap_or_default();
+                    let draft_key = format!("todo_plan:{todo_id}");
+                    let lines: Vec<String> = if initial_plan.is_empty() {
+                        vec![String::new()]
+                    } else {
+                        initial_plan.lines().map(ToString::to_string).collect()
+                    };
+                    self.drafts.insert(draft_key, TextArea::new(lines));
+                    if let ActiveModal::TodoDetail(st) = &mut self.modal {
+                        st.editing_plan = true;
+                    }
                     None
                 }
-                KeyCode::Char(' ') => self.cycle_selected_todo_status(),
+                KeyCode::Char(' ') => self.cycle_todo_status_by_id(&todo_id),
                 _ => None,
             }
         }
     }
 
     fn cycle_selected_todo_status(&mut self) -> Option<TuiAction> {
-        if self.is_readonly() {
-            self.status_message = Some("Read-only session (agent disconnected)".into());
-            return None;
-        }
         let ordered_ids = self.visible_todo_ids();
         if ordered_ids.is_empty() {
             return None;
         }
         let idx = self.v2.selected_todo.min(ordered_ids.len() - 1);
         let todo_id = ordered_ids[idx].clone();
+        self.cycle_todo_status_by_id(&todo_id)
+    }
+
+    fn cycle_todo_status_by_id(&mut self, todo_id: &str) -> Option<TuiAction> {
+        if self.is_readonly() {
+            self.status_message = Some("Read-only session (agent disconnected)".into());
+            return None;
+        }
         let next_status = self
             .v2
             .todos
@@ -2791,9 +2947,12 @@ impl App {
                 t.steered_by_user = true;
                 next
             })?;
-        self.status_message = Some(format!("Todo {todo_id} -> {}", next_status.as_str()));
+        self.status_message = Some(format!(
+            "Todo #{todo_id} -> {} [steered]",
+            next_status.as_str()
+        ));
         Some(TuiAction::UpdateTodo {
-            todo_id,
+            todo_id: todo_id.to_string(),
             status: Some(next_status),
             plan: None,
             steered_by_user: Some(true),
