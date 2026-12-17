@@ -846,23 +846,27 @@ fn v2_session_header_readonly_badge_and_hierarchical_todos_panel() {
     );
     app.set_active_page(ActivePage::Todos);
 
-    let mut terminal = Terminal::new(TestBackend::new(130, 28)).unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(160, 28)).unwrap();
     terminal.draw(|f| render(f, &mut app)).unwrap();
     let txt = buffer_text(&terminal);
     assert!(txt.contains("piqado"));
     assert!(txt.contains("agent-1"));
     assert!(txt.contains("LIVE"));
     assert!(txt.contains("Build Reactive TUI"));
+    assert!(txt.contains("★ Summary"));
     assert!(txt.contains("Todos (0/2)"));
-    assert!(txt.contains("[ticket] Ship #45"));
-    assert!(txt.contains("[step] Render Todos panel"));
-    assert!(txt.contains("td-1"));
-    assert!(txt.contains("[conflict: GH-45]"));
-    assert!(app
-        .layout
-        .url_links
-        .iter()
-        .any(|(_, u)| u == "https://github.com/outputty/piqado/pull/51"));
+    assert!(txt.contains("Q&A (0 open)"));
+    assert!(txt.contains("#td-1 Ship #45 [ticket] (0/1)"));
+    // Children stay collapsed until manually unwrapped
+    assert!(!txt.contains("Render Todos panel"));
+
+    // Manually unwrap td-1 to reveal child step
+    app.v2.expanded_todos.insert("td-1".into());
+    terminal.draw(|f| render(f, &mut app)).unwrap();
+    let txt_expanded = buffer_text(&terminal);
+    assert!(txt_expanded.contains("#td-2 Render Todos panel [step]"));
+    assert!(txt_expanded.contains("td-1"));
+    assert!(txt_expanded.contains("!conflict"));
 
     // Task switch delta updates header immediately
     let switch_env = EventEnvelope::new(
