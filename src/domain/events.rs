@@ -89,6 +89,10 @@ pub enum DomainEvent {
         todo_id: String,
         title: String,
         status: String,
+        #[serde(default)]
+        steered_by_user: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plan: Option<String>,
     },
     TodoDeleted {
         project_id: String,

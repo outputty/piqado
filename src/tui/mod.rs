@@ -32,7 +32,7 @@ use crate::tui::components::layout::{
 };
 use crate::tui::components::modals::{
     render_answers_modal, render_discussion_window, render_project_picker, render_revert_modal,
-    ActiveModal,
+    render_todo_detail_modal, ActiveModal,
 };
 use crate::tui::components::pages::{
     render_action_log, render_question_page, render_section_page, render_summary_page,
@@ -257,6 +257,9 @@ pub fn render(frame: &mut Frame, app: &mut App) {
                 dim_backdrop(frame);
                 render_answers_modal(frame, full, app, &board, &code);
             }
+        }
+        ActiveModal::TodoDetail(_) => {
+            render_todo_detail_modal(frame, full, app);
         }
         ActiveModal::None => {}
     }
@@ -496,6 +499,28 @@ pub async fn execute_action(
                     }),
                 )
                 .await?;
+        }
+        TuiAction::UpdateTodo {
+            todo_id,
+            status,
+            plan,
+            steered_by_user,
+        } => {
+            let mut params = serde_json::json!({ "todo_id": todo_id });
+            if let Some(map) = params.as_object_mut() {
+                if let Some(st) = status {
+                    map.insert("status".to_string(), serde_json::json!(st.as_str()));
+                }
+                if let Some(p) = plan {
+                    map.insert("plan".to_string(), serde_json::json!(Some(p)));
+                }
+                if let Some(steered) = steered_by_user {
+                    map.insert("steered_by_user".to_string(), serde_json::json!(steered));
+                }
+            }
+            let _ = v2_rpc_call(client, "todo.update", params)
+                .await
+                .map_err(std::io::Error::other)?;
         }
         TuiAction::CopyText(text) => {
             copy_to_clipboard(&text);

@@ -86,8 +86,9 @@ struct NewCheckpointRow<'a> {
     snapshot_json: Option<String>,
 }
 
-#[derive(Queryable, Selectable, Insertable)]
+#[derive(Queryable, Selectable, Insertable, AsChangeset)]
 #[diesel(table_name = v2_todos)]
+#[diesel(treat_none_as_null = true)]
 #[diesel(check_for_backend(diesel::sqlite::Sqlite))]
 struct TodoRow {
     id: String,
@@ -111,6 +112,11 @@ struct TodoRow {
     last_synced_at: Option<String>,
     created_at: String,
     updated_at: String,
+    description: Option<String>,
+    active_form: Option<String>,
+    owner: Option<String>,
+    steered_by_user: i32,
+    metadata_json: Option<String>,
 }
 
 #[derive(Queryable, Selectable, Insertable)]
@@ -137,6 +143,12 @@ fn todo_from_row(row: TodoRow) -> Result<TodoItem, DomainError> {
         }),
         _ => None,
     };
+    let metadata: Option<serde_json::Value> = row
+        .metadata_json
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(|e| DomainError::Storage(format!("parse todo metadata: {e}")))?;
     Ok(TodoItem {
         id: row.id,
         project_id: row.project_id,
@@ -144,6 +156,10 @@ fn todo_from_row(row: TodoRow) -> Result<TodoItem, DomainError> {
         parent_id: row.parent_id,
         kind: TodoKind::parse(&row.kind)?,
         subject: row.subject,
+        description: row.description,
+        active_form: row.active_form,
+        owner: row.owner,
+        steered_by_user: row.steered_by_user != 0,
         status: TodoStatus::parse(&row.status)?,
         plan: row.plan,
         summary: row.summary,
@@ -151,6 +167,7 @@ fn todo_from_row(row: TodoRow) -> Result<TodoItem, DomainError> {
         blocked_by,
         blocked_reason: row.blocked_reason,
         pr_url: row.pr_url,
+        metadata,
         external,
         created_at: row.created_at,
         updated_at: row.updated_at,
@@ -160,6 +177,12 @@ fn todo_from_row(row: TodoRow) -> Result<TodoItem, DomainError> {
 fn todo_to_row(todo: &TodoItem) -> Result<TodoRow, DomainError> {
     let blocked_by_json = serde_json::to_string(&todo.blocked_by)
         .map_err(|e| DomainError::Storage(format!("serialize todo blocked_by: {e}")))?;
+    let metadata_json = todo
+        .metadata
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|e| DomainError::Storage(format!("serialize todo metadata: {e}")))?;
     let (external_provider, external_id, external_url, external_etag, sync_state, last_synced_at) =
         match &todo.external {
             Some(ext) => (
@@ -201,6 +224,11 @@ fn todo_to_row(todo: &TodoItem) -> Result<TodoRow, DomainError> {
         last_synced_at,
         created_at: todo.created_at.clone(),
         updated_at: todo.updated_at.clone(),
+        description: todo.description.clone(),
+        active_form: todo.active_form.clone(),
+        owner: todo.owner.clone(),
+        steered_by_user: i32::from(todo.steered_by_user),
+        metadata_json,
     })
 }
 
@@ -616,25 +644,7 @@ impl Storage for SqliteStore {
             .values(&row)
             .on_conflict(v2_todos::id)
             .do_update()
-            .set((
-                v2_todos::parent_id.eq(&row.parent_id),
-                v2_todos::kind.eq(&row.kind),
-                v2_todos::subject.eq(&row.subject),
-                v2_todos::status.eq(&row.status),
-                v2_todos::plan.eq(&row.plan),
-                v2_todos::summary.eq(&row.summary),
-                v2_todos::code_example.eq(&row.code_example),
-                v2_todos::blocked_by_json.eq(&row.blocked_by_json),
-                v2_todos::blocked_reason.eq(&row.blocked_reason),
-                v2_todos::pr_url.eq(&row.pr_url),
-                v2_todos::external_provider.eq(&row.external_provider),
-                v2_todos::external_id.eq(&row.external_id),
-                v2_todos::external_url.eq(&row.external_url),
-                v2_todos::external_etag.eq(&row.external_etag),
-                v2_todos::sync_state.eq(&row.sync_state),
-                v2_todos::last_synced_at.eq(&row.last_synced_at),
-                v2_todos::updated_at.eq(&row.updated_at),
-            ))
+            .set(&row)
             .execute(&mut *conn)
             .map_err(|e| DomainError::Storage(format!("upsert todo: {e}")))?;
         Ok(todo)

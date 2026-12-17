@@ -30,14 +30,14 @@ impl TodoService {
                 id: input.task_id.clone(),
             })?;
 
-        let id = input
-            .id
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| format!("todo-{}", Uuid::new_v4().simple()));
+        let existing = self.storage.list_todos_by_task(&task.id)?;
+        let id = match input.id.filter(|s| !s.trim().is_empty()) {
+            Some(explicit) => explicit,
+            None => self.next_short_id(existing.len())?,
+        };
 
         let mut todo = TodoItem::new(id, &task.project_id, &task.id, input.kind, input.subject)?;
 
-        let existing = self.storage.list_todos_by_task(&task.id)?;
         let by_id: HashMap<&str, &TodoItem> = existing.iter().map(|t| (t.id.as_str(), t)).collect();
 
         if let Some(ref parent_id) = input.parent_id {
@@ -79,16 +79,86 @@ impl TodoService {
         if let Some(status) = input.status {
             todo.status = status;
         }
+        todo.description = input.description;
+        todo.active_form = input.active_form;
+        todo.owner = input.owner;
         todo.plan = input.plan;
         todo.summary = input.summary;
         todo.code_example = input.code_example;
         todo.blocked_reason = input.blocked_reason;
         todo.pr_url = input.pr_url;
+        todo.metadata = input.metadata;
         todo.external = input.external;
 
         let saved = self.storage.upsert_todo(todo)?;
         self.emit_upserted(&saved);
+
+        for mut sub in input.subtasks {
+            if sub.task_id.trim().is_empty() {
+                sub.task_id = saved.task_id.clone();
+            }
+            sub.parent_id = Some(saved.id.clone());
+            self.create(sub)?;
+        }
+        for mut step in input.steps {
+            if step.task_id.trim().is_empty() {
+                step.task_id = saved.task_id.clone();
+            }
+            step.parent_id = Some(saved.id.clone());
+            self.create(step)?;
+        }
+
         Ok(saved)
+    }
+
+    /// Creates a batch of root todos (and any nested `subtasks`/`steps`) under `task_id`,
+    /// returning every created item in creation order.
+    pub fn create_batch(
+        &self,
+        task_id: &str,
+        inputs: Vec<CreateTodoInput>,
+    ) -> Result<Vec<TodoItem>, DomainError> {
+        let mut created = Vec::new();
+        for mut input in inputs {
+            if input.task_id.trim().is_empty() {
+                input.task_id = task_id.to_string();
+            }
+            created.push(self.create(input)?);
+        }
+        Ok(created)
+    }
+
+    /// Removes all todos belonging to `task_id` and emits `TodoDeleted` for each.
+    pub fn clear(&self, task_id: &str) -> Result<usize, DomainError> {
+        let items = self.storage.list_todos_by_task(task_id)?;
+        let mut count = 0;
+        for item in items {
+            if self.storage.delete_todo(&item.id)? {
+                count += 1;
+                self.events.publish(
+                    &item.project_id,
+                    None,
+                    Some(&item.task_id),
+                    DomainEvent::TodoDeleted {
+                        project_id: item.project_id.clone(),
+                        task_id: item.task_id.clone(),
+                        todo_id: item.id,
+                    },
+                );
+            }
+        }
+        Ok(count)
+    }
+
+    fn next_short_id(&self, hint: usize) -> Result<String, DomainError> {
+        let start = hint.saturating_add(1);
+        for n in start..start.saturating_add(1000) {
+            let candidate = n.to_string();
+            if self.storage.get_todo(&candidate)?.is_none() {
+                return Ok(candidate);
+            }
+        }
+        Ok(format!("todo-{}", Uuid::new_v4().simple()))
     }
 
     pub fn get(&self, todo_id: &str) -> Result<TodoItem, DomainError> {
@@ -161,6 +231,18 @@ impl TodoService {
             }
             todo.subject = trimmed.to_string();
         }
+        if let Some(description) = input.description {
+            todo.description = description;
+        }
+        if let Some(active_form) = input.active_form {
+            todo.active_form = active_form;
+        }
+        if let Some(owner) = input.owner {
+            todo.owner = owner;
+        }
+        if let Some(steered) = input.steered_by_user {
+            todo.steered_by_user = steered;
+        }
         if let Some(status) = input.status {
             todo.status = status;
         }
@@ -178,6 +260,9 @@ impl TodoService {
         }
         if let Some(pr_url) = input.pr_url {
             todo.pr_url = pr_url;
+        }
+        if let Some(metadata) = input.metadata {
+            todo.metadata = metadata;
         }
 
         if !input.remove_blocked_by.is_empty() {
@@ -324,6 +409,8 @@ impl TodoService {
                 todo_id: todo.id.clone(),
                 title: todo.subject.clone(),
                 status: todo.status.as_str().to_string(),
+                steered_by_user: todo.steered_by_user,
+                plan: todo.plan.clone(),
             },
         );
     }

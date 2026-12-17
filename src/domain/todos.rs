@@ -4,16 +4,18 @@ use thiserror::Error;
 
 use crate::domain::DomainError;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TodoKind {
     Ticket,
     Layer,
+    #[default]
     Step,
     Plan,
     Review,
     Fix,
     Research,
+    Ruling,
 }
 
 impl TodoKind {
@@ -26,6 +28,7 @@ impl TodoKind {
             Self::Review => "review",
             Self::Fix => "fix",
             Self::Research => "research",
+            Self::Ruling => "ruling",
         }
     }
 
@@ -38,10 +41,15 @@ impl TodoKind {
             "review" => Ok(Self::Review),
             "fix" => Ok(Self::Fix),
             "research" => Ok(Self::Research),
+            "ruling" => Ok(Self::Ruling),
             other => Err(DomainError::Validation(format!(
                 "invalid todo kind '{other}'"
             ))),
         }
+    }
+
+    pub fn is_runtime_step(&self) -> bool {
+        matches!(self, Self::Step | Self::Review | Self::Fix)
     }
 }
 
@@ -142,6 +150,14 @@ pub struct TodoItem {
     pub parent_id: Option<String>,
     pub kind: TodoKind,
     pub subject: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_form: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    #[serde(default)]
+    pub steered_by_user: bool,
     pub status: TodoStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<String>,
@@ -155,6 +171,8 @@ pub struct TodoItem {
     pub blocked_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pr_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external: Option<ExternalLink>,
     pub created_at: String,
@@ -201,6 +219,10 @@ impl TodoItem {
             parent_id: None,
             kind,
             subject: subject.trim().to_string(),
+            description: None,
+            active_form: None,
+            owner: None,
+            steered_by_user: false,
             status: TodoStatus::Pending,
             plan: None,
             summary: None,
@@ -208,6 +230,7 @@ impl TodoItem {
             blocked_by: Vec::new(),
             blocked_reason: None,
             pr_url: None,
+            metadata: None,
             external: None,
             created_at: now.clone(),
             updated_at: now,
@@ -226,16 +249,23 @@ pub enum TodoFilter {
     Completed,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct CreateTodoInput {
     #[serde(default)]
     pub id: Option<String>,
+    #[serde(default)]
     pub task_id: String,
     #[serde(default)]
     pub parent_id: Option<String>,
     #[serde(default = "default_todo_kind")]
     pub kind: TodoKind,
     pub subject: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub active_form: Option<String>,
+    #[serde(default)]
+    pub owner: Option<String>,
     #[serde(default)]
     pub status: Option<TodoStatus>,
     #[serde(default)]
@@ -251,7 +281,13 @@ pub struct CreateTodoInput {
     #[serde(default)]
     pub pr_url: Option<String>,
     #[serde(default)]
+    pub metadata: Option<serde_json::Value>,
+    #[serde(default)]
     pub external: Option<ExternalLink>,
+    #[serde(default)]
+    pub subtasks: Vec<CreateTodoInput>,
+    #[serde(default)]
+    pub steps: Vec<CreateTodoInput>,
 }
 
 fn default_todo_kind() -> TodoKind {
@@ -266,6 +302,14 @@ pub struct UpdateTodoInput {
     pub kind: Option<TodoKind>,
     #[serde(default)]
     pub subject: Option<String>,
+    #[serde(default)]
+    pub description: Option<Option<String>>,
+    #[serde(default)]
+    pub active_form: Option<Option<String>>,
+    #[serde(default)]
+    pub owner: Option<Option<String>>,
+    #[serde(default)]
+    pub steered_by_user: Option<bool>,
     #[serde(default)]
     pub status: Option<TodoStatus>,
     #[serde(default)]
@@ -282,6 +326,8 @@ pub struct UpdateTodoInput {
     pub blocked_reason: Option<Option<String>>,
     #[serde(default)]
     pub pr_url: Option<Option<String>>,
+    #[serde(default)]
+    pub metadata: Option<Option<serde_json::Value>>,
     #[serde(default)]
     pub complete_children: bool,
 }

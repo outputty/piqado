@@ -119,6 +119,11 @@ diesel::table! {
         last_synced_at -> Nullable<Text>,
         created_at -> Text,
         updated_at -> Text,
+        description -> Nullable<Text>,
+        active_form -> Nullable<Text>,
+        owner -> Nullable<Text>,
+        steered_by_user -> Integer,
+        metadata_json -> Nullable<Text>,
     }
 }
 

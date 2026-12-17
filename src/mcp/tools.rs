@@ -222,7 +222,7 @@ pub struct TaskActivateParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct TodoManageParams {
-    /// Action to perform: create, get, list, update, delete.
+    /// Action to perform: create, get, list, update, delete, clear.
     pub action: String,
     #[serde(default)]
     pub todo_id: Option<String>,
@@ -236,6 +236,14 @@ pub struct TodoManageParams {
     pub kind: Option<String>,
     #[serde(default)]
     pub subject: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub active_form: Option<String>,
+    #[serde(default)]
+    pub owner: Option<String>,
+    #[serde(default)]
+    pub steered_by_user: Option<bool>,
     #[serde(default)]
     pub status: Option<String>,
     #[serde(default)]
@@ -255,9 +263,23 @@ pub struct TodoManageParams {
     #[serde(default)]
     pub pr_url: Option<String>,
     #[serde(default)]
+    pub metadata: Option<serde_json::Value>,
+    #[serde(default)]
     pub complete_children: bool,
     #[serde(default)]
     pub filter: Option<String>,
+    /// Set false on `list` to hide runtime steps (`step`, `review`, `fix`).
+    #[serde(default)]
+    pub include_steps: Option<bool>,
+    /// Batch of todo items (each may nest `subtasks` and `steps`) for `action: "create"`.
+    #[serde(default)]
+    pub tasks: Vec<serde_json::Value>,
+    /// Nested subtasks under the created item for `action: "create"`.
+    #[serde(default)]
+    pub subtasks: Vec<serde_json::Value>,
+    /// Nested runtime steps under the created item for `action: "create"`.
+    #[serde(default)]
+    pub steps: Vec<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -742,21 +764,43 @@ impl PiqadoMcpServer {
     }
 
     #[tool(
-        description = "Create, list, get, update, or delete native hierarchical todos/issues on a v2 task (with dependency cycle rejection, complete_children, and filter support)."
+        description = "Create (single or batch `tasks[]` with nested `subtasks[]`/`steps[]`), list, get, update, delete, or clear native hierarchical todos/issues on a v2 task. If `task_id` is omitted, resolves the workspace's active session task automatically."
     )]
     pub async fn todo_manage(
         &self,
         Parameters(params): Parameters<TodoManageParams>,
+        context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
+        let needs_task_id = matches!(params.action.as_str(), "create" | "clear")
+            || (params.action == "list" && params.project_id.is_none());
+        let resolved_task_id = match params.task_id.clone() {
+            Some(tid) if !tid.trim().is_empty() => Some(tid),
+            _ if needs_task_id => Some(
+                self.resolve_or_create_default_task(params.project_id.as_deref(), &context)
+                    .await?,
+            ),
+            _ => None,
+        };
+
         let (method, rpc_params) = match params.action.as_str() {
+            "create" if !params.tasks.is_empty() => (
+                "todo.create_batch",
+                serde_json::json!({
+                    "task_id": resolved_task_id,
+                    "tasks": params.tasks,
+                }),
+            ),
             "create" => (
                 "todo.create",
                 serde_json::json!({
                     "id": params.todo_id,
-                    "task_id": params.task_id,
+                    "task_id": resolved_task_id,
                     "parent_id": params.parent_id,
                     "kind": params.kind.unwrap_or_else(|| "step".to_string()),
                     "subject": params.subject,
+                    "description": params.description,
+                    "active_form": params.active_form,
+                    "owner": params.owner,
                     "status": params.status,
                     "plan": params.plan,
                     "summary": params.summary,
@@ -764,15 +808,19 @@ impl PiqadoMcpServer {
                     "blocked_by": params.blocked_by,
                     "blocked_reason": params.blocked_reason,
                     "pr_url": params.pr_url,
+                    "metadata": params.metadata,
+                    "subtasks": params.subtasks,
+                    "steps": params.steps,
                 }),
             ),
             "get" => ("todo.get", serde_json::json!({ "todo_id": params.todo_id })),
             "list" => (
                 "todo.list",
                 serde_json::json!({
-                    "task_id": params.task_id,
+                    "task_id": resolved_task_id,
                     "project_id": params.project_id,
                     "filter": params.filter.unwrap_or_else(|| "all".to_string()),
+                    "include_steps": params.include_steps.unwrap_or(true),
                 }),
             ),
             "update" => (
@@ -782,6 +830,10 @@ impl PiqadoMcpServer {
                     "parent_id": params.parent_id.map(Some),
                     "kind": params.kind,
                     "subject": params.subject,
+                    "description": params.description.map(Some),
+                    "active_form": params.active_form.map(Some),
+                    "owner": params.owner.map(Some),
+                    "steered_by_user": params.steered_by_user,
                     "status": params.status,
                     "plan": params.plan.map(Some),
                     "summary": params.summary.map(Some),
@@ -790,12 +842,17 @@ impl PiqadoMcpServer {
                     "remove_blocked_by": params.remove_blocked_by,
                     "blocked_reason": params.blocked_reason.map(Some),
                     "pr_url": params.pr_url.map(Some),
+                    "metadata": params.metadata.map(Some),
                     "complete_children": params.complete_children,
                 }),
             ),
             "delete" => (
                 "todo.delete",
                 serde_json::json!({ "todo_id": params.todo_id }),
+            ),
+            "clear" => (
+                "todo.clear",
+                serde_json::json!({ "task_id": resolved_task_id }),
             ),
             other => {
                 return Err(McpError::invalid_params(
@@ -808,8 +865,7 @@ impl PiqadoMcpServer {
         let result = self.backend.v2_rpc(method, rpc_params).await?;
         let text = serde_json::to_string_pretty(&result).unwrap_or_default();
         let mut links = Vec::new();
-        if let Some(tid) = params
-            .task_id
+        if let Some(tid) = resolved_task_id
             .as_deref()
             .or_else(|| result.get("task_id").and_then(|v| v.as_str()))
         {

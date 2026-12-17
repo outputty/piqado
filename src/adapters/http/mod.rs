@@ -555,6 +555,25 @@ pub async fn dispatch(
             let todo = services.todos.create(input)?;
             to_json(todo)
         }
+        "todo.create_batch" => {
+            #[derive(Deserialize)]
+            struct P {
+                task_id: String,
+                tasks: Vec<CreateTodoInput>,
+            }
+            let p: P = parse_params(params)?;
+            let created = services.todos.create_batch(&p.task_id, p.tasks)?;
+            to_json(created)
+        }
+        "todo.clear" => {
+            #[derive(Deserialize)]
+            struct P {
+                task_id: String,
+            }
+            let p: P = parse_params(params)?;
+            let cleared = services.todos.clear(&p.task_id)?;
+            Ok(json!({ "cleared": cleared, "task_id": p.task_id }))
+        }
         "todo.get" => {
             #[derive(Deserialize)]
             struct P {
@@ -565,6 +584,9 @@ pub async fn dispatch(
             to_json(todo)
         }
         "todo.list" => {
+            fn default_true() -> bool {
+                true
+            }
             #[derive(Deserialize)]
             struct P {
                 #[serde(default)]
@@ -573,9 +595,11 @@ pub async fn dispatch(
                 project_id: Option<String>,
                 #[serde(default)]
                 filter: TodoFilter,
+                #[serde(default = "default_true")]
+                include_steps: bool,
             }
             let p: P = parse_params(params)?;
-            let todos = match (p.task_id, p.project_id) {
+            let mut todos = match (p.task_id, p.project_id) {
                 (Some(tid), _) => services.todos.list_by_task(&tid, p.filter)?,
                 (None, Some(pid)) => services.todos.list_by_project(&pid, p.filter)?,
                 (None, None) => {
@@ -584,6 +608,9 @@ pub async fn dispatch(
                     ));
                 }
             };
+            if !p.include_steps {
+                todos.retain(|t| !t.kind.is_runtime_step());
+            }
             to_json(todos)
         }
         "todo.update" => {

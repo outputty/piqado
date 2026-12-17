@@ -309,6 +309,8 @@ impl SyncService {
                 todo_id: todo.id.clone(),
                 title: todo.subject.clone(),
                 status: todo.status.as_str().to_string(),
+                steered_by_user: todo.steered_by_user,
+                plan: todo.plan.clone(),
             },
         );
     }
