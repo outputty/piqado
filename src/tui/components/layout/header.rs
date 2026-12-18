@@ -188,10 +188,29 @@ fn render_v2_session_header(frame: &mut Frame, area: Rect, app: &mut App) {
         .as_ref()
         .map(|p| p.name.as_str())
         .unwrap_or("Project");
+    let other_projects = app.v2.projects.len().saturating_sub(1);
+    let proj_pill = if other_projects > 0 {
+        format!(" ▾ {proj_name} [+{other_projects}] ")
+    } else {
+        format!(" ▾ {proj_name} ")
+    };
+    let proj_pill_w = proj_pill.chars().count() as u16;
+    app.layout.project_pill_rect = Some(Rect::new(area.x, area.y, proj_pill_w, 1));
+
     let session = app.v2.session.as_ref();
     let sess_label = session
         .and_then(|s| s.name.as_deref().or(Some(s.id.as_str())))
         .unwrap_or("session");
+    let total_sessions = app.v2.sessions.len();
+    let sess_idx = session
+        .and_then(|cur| app.v2.sessions.iter().position(|s| s.id == cur.id))
+        .map(|i| i + 1)
+        .unwrap_or(1);
+    let sess_pill = if total_sessions > 1 {
+        format!(" {sess_label} ({sess_idx}/{total_sessions}) [w/p] ")
+    } else {
+        format!(" {sess_label} ")
+    };
     let is_ro = app.is_readonly();
     let task_title = app
         .v2
@@ -202,7 +221,7 @@ fn render_v2_session_header(frame: &mut Frame, area: Rect, app: &mut App) {
 
     let mut spans: Vec<Span<'static>> = vec![
         Span::styled(
-            format!(" {proj_name} "),
+            proj_pill,
             Style::default()
                 .fg(Color::Black)
                 .bg(Color::Magenta)
@@ -210,7 +229,7 @@ fn render_v2_session_header(frame: &mut Frame, area: Rect, app: &mut App) {
         ),
         Span::styled(" → ", Style::default().fg(Color::DarkGray)),
         Span::styled(
-            format!(" {sess_label} "),
+            sess_pill,
             Style::default()
                 .fg(Color::White)
                 .bg(Color::DarkGray)

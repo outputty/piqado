@@ -116,6 +116,10 @@ pub enum TuiAction {
         plan: Option<String>,
         steered_by_user: Option<bool>,
     },
+    SwitchV2Session {
+        project_id: String,
+        session_id: String,
+    },
     CopyText(String),
     OpenUrl(String),
     Quit,
@@ -209,6 +213,8 @@ pub struct WorkspaceUiState {
 
 #[derive(Debug, Clone, Default)]
 pub struct V2SessionState {
+    pub projects: Vec<Project>,
+    pub sessions: Vec<Session>,
     pub project: Option<Project>,
     pub session: Option<Session>,
     pub active_task: Option<Task>,
@@ -1694,6 +1700,9 @@ impl App {
                 }
             }
             KeyCode::Char('w') => {
+                if self.v2.sessions.len() > 1 {
+                    return self.cycle_v2_session();
+                }
                 self.cycle_workspace_in_project();
             }
             KeyCode::Char('p') => {
@@ -2015,8 +2024,91 @@ impl App {
         None
     }
 
+    pub fn filtered_v2_sessions(&self) -> Vec<(String, Session)> {
+        let q = match &self.modal {
+            ActiveModal::ProjectPicker(st) => st.query.trim().to_lowercase(),
+            _ => String::new(),
+        };
+        let proj_names: HashMap<&str, &str> = self
+            .v2
+            .projects
+            .iter()
+            .map(|p| (p.id.as_str(), p.name.as_str()))
+            .collect();
+        self.v2
+            .sessions
+            .iter()
+            .filter_map(|s| {
+                let pname = proj_names
+                    .get(s.project_id.as_str())
+                    .copied()
+                    .unwrap_or(s.project_id.as_str());
+                let sname = s.name.as_deref().unwrap_or(s.id.as_str());
+                if q.is_empty()
+                    || pname.to_lowercase().contains(&q)
+                    || sname.to_lowercase().contains(&q)
+                    || s.id.to_lowercase().contains(&q)
+                {
+                    Some((pname.to_string(), s.clone()))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    pub fn select_v2_session(&mut self, project_id: &str, session_id: &str) -> Option<TuiAction> {
+        let proj = self
+            .v2
+            .projects
+            .iter()
+            .find(|p| p.id == project_id)
+            .cloned();
+        let sess = self
+            .v2
+            .sessions
+            .iter()
+            .find(|s| s.id == session_id)
+            .cloned()?;
+        self.v2.project = proj;
+        self.v2.session = Some(sess.clone());
+        self.v2.active_task = None;
+        self.v2.todos.clear();
+        self.v2.expanded_todos.clear();
+        self.v2.selected_todo = 0;
+        let label = sess.name.as_deref().unwrap_or(sess.id.as_str());
+        self.status_message = Some(format!("Switched to session '{label}'"));
+        Some(TuiAction::SwitchV2Session {
+            project_id: project_id.to_string(),
+            session_id: session_id.to_string(),
+        })
+    }
+
+    pub fn cycle_v2_session(&mut self) -> Option<TuiAction> {
+        if self.v2.sessions.len() <= 1 {
+            return None;
+        }
+        let cur_id = self.v2.session.as_ref().map(|s| s.id.as_str());
+        let cur_idx = cur_id
+            .and_then(|id| self.v2.sessions.iter().position(|s| s.id == id))
+            .unwrap_or(0);
+        let next = self.v2.sessions[(cur_idx + 1) % self.v2.sessions.len()].clone();
+        self.select_v2_session(&next.project_id, &next.id)
+    }
+
     fn handle_project_picker_key(&mut self, key: KeyEvent) -> Option<TuiAction> {
-        let groups = self.filtered_projects();
+        let use_v2 = !self.v2.sessions.is_empty();
+        let v2_items = if use_v2 {
+            self.filtered_v2_sessions()
+        } else {
+            Vec::new()
+        };
+        let groups = if use_v2 {
+            Vec::new()
+        } else {
+            self.filtered_projects()
+        };
+        let count = if use_v2 { v2_items.len() } else { groups.len() };
         match key.code {
             KeyCode::Esc => {
                 self.close_project_picker();
@@ -2026,37 +2118,44 @@ impl App {
                     ActiveModal::ProjectPicker(st) => st.selected,
                     _ => 0,
                 };
-                if let Some(group) = groups.get(selected) {
+                if use_v2 {
+                    if let Some((_, sess)) = v2_items.get(selected) {
+                        let pid = sess.project_id.clone();
+                        let sid = sess.id.clone();
+                        self.close_project_picker();
+                        return self.select_v2_session(&pid, &sid);
+                    }
+                } else if let Some(group) = groups.get(selected) {
                     let name = group.name.clone();
                     self.select_project(&name);
                 }
                 self.close_project_picker();
             }
             KeyCode::Down | KeyCode::Tab => {
-                if !groups.is_empty() {
+                if count > 0 {
                     if let ActiveModal::ProjectPicker(st) = &mut self.modal {
-                        st.selected = (st.selected + 1) % groups.len();
+                        st.selected = (st.selected + 1) % count;
                     }
                 }
             }
             KeyCode::Up | KeyCode::BackTab => {
-                if !groups.is_empty() {
+                if count > 0 {
                     if let ActiveModal::ProjectPicker(st) = &mut self.modal {
-                        st.selected = (st.selected + groups.len() - 1) % groups.len();
+                        st.selected = (st.selected + count - 1) % count;
                     }
                 }
             }
             KeyCode::Char('j') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                if !groups.is_empty() {
+                if count > 0 {
                     if let ActiveModal::ProjectPicker(st) = &mut self.modal {
-                        st.selected = (st.selected + 1) % groups.len();
+                        st.selected = (st.selected + 1) % count;
                     }
                 }
             }
             KeyCode::Char('k') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                if !groups.is_empty() {
+                if count > 0 {
                     if let ActiveModal::ProjectPicker(st) = &mut self.modal {
-                        st.selected = (st.selected + groups.len() - 1) % groups.len();
+                        st.selected = (st.selected + count - 1) % count;
                     }
                 }
             }
@@ -2308,10 +2407,13 @@ impl App {
                     return None;
                 }
             }
-            for (rect, project_name) in self.layout.project_picker_rows.clone() {
+            for (rect, entry) in self.layout.project_picker_rows.clone() {
                 if hit(rect) {
-                    self.select_project(&project_name);
                     self.close_project_picker();
+                    if let Some((pid, sid)) = entry.split_once('\x1f') {
+                        return self.select_v2_session(pid, sid);
+                    }
+                    self.select_project(&entry);
                     return None;
                 }
             }
@@ -2669,7 +2771,8 @@ impl App {
             | TuiAction::ArchiveBoard { .. }
             | TuiAction::RevertCheckpoint { .. }
             | TuiAction::SendPlan { .. }
-            | TuiAction::UpdateTodo { .. } => {
+            | TuiAction::UpdateTodo { .. }
+            | TuiAction::SwitchV2Session { .. } => {
                 self.status_message = Some("Read-only session (agent disconnected)".into());
                 None
             }
@@ -2959,6 +3062,12 @@ impl App {
         })
     }
 
+    /// Update the cached catalog of all v2 projects & sessions so the user can swap between them.
+    pub fn set_v2_catalog(&mut self, projects: Vec<Project>, sessions: Vec<Session>) {
+        self.v2.projects = projects;
+        self.v2.sessions = sessions;
+    }
+
     /// Bootstrap v2 reactive state from `session.snapshot` / `task.snapshot` without polling `board.list`.
     pub fn apply_v2_snapshot(
         &mut self,
@@ -3089,23 +3198,49 @@ impl App {
                 project_id,
                 session_id,
             } => {
-                if self.v2.project.is_none() {
+                if !self.v2.projects.iter().any(|p| p.id == *project_id) {
                     if let Ok(proj) = Project::new(UpsertProjectInput {
                         id: project_id.clone(),
                         name: project_id.clone(),
                         repo_root: None,
                     }) {
-                        self.v2.project = Some(proj);
+                        self.v2.projects.push(proj);
                     }
                 }
                 if let Ok(sess) = Session::new(session_id, project_id, None) {
-                    self.v2.session = Some(sess);
-                    self.status_message = Some(format!("Session '{session_id}' attached — live"));
+                    if let Some(existing) =
+                        self.v2.sessions.iter_mut().find(|s| s.id == *session_id)
+                    {
+                        existing.status = SessionStatus::Live;
+                    } else {
+                        self.v2.sessions.insert(0, sess.clone());
+                    }
+                    let is_current = self
+                        .v2
+                        .session
+                        .as_ref()
+                        .is_none_or(|cur| cur.id == *session_id);
+                    if is_current {
+                        if self.v2.project.is_none() {
+                            self.v2.project = self
+                                .v2
+                                .projects
+                                .iter()
+                                .find(|p| p.id == *project_id)
+                                .cloned();
+                        }
+                        self.v2.session = Some(sess);
+                        self.status_message =
+                            Some(format!("Session '{session_id}' attached — live"));
+                    }
                 }
             }
             DomainEvent::SessionStatusChanged {
                 session_id, status, ..
             } => {
+                if let Some(existing) = self.v2.sessions.iter_mut().find(|s| s.id == *session_id) {
+                    existing.status = *status;
+                }
                 if let Some(ref mut sess) = self.v2.session {
                     if sess.id == *session_id {
                         sess.status = *status;
@@ -3127,10 +3262,19 @@ impl App {
                 task_id,
                 ..
             } => {
+                if let Some(existing) = self.v2.sessions.iter_mut().find(|s| s.id == *session_id) {
+                    existing.active_task_id = task_id.clone();
+                }
+                let is_current = self
+                    .v2
+                    .session
+                    .as_ref()
+                    .is_some_and(|sess| sess.id == *session_id);
+                if !is_current {
+                    return None;
+                }
                 if let Some(ref mut sess) = self.v2.session {
-                    if sess.id == *session_id {
-                        sess.active_task_id = task_id.clone();
-                    }
+                    sess.active_task_id = task_id.clone();
                 }
                 match task_id {
                     Some(tid) => {
