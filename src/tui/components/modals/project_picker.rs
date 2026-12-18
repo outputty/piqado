@@ -22,9 +22,15 @@ pub fn render_project_picker(frame: &mut Frame, full: Rect, app: &mut App) {
     app.layout.project_picker_area = Some(win);
     frame.render_widget(Clear, win);
 
+    let use_v2 = !app.v2.sessions.is_empty();
+    let title = if use_v2 {
+        " Sessions & Projects  [Type to filter • ↑↓ move • Enter select • Esc close] "
+    } else {
+        " Projects  [Type to filter • ↑↓ move • Enter select • Esc close] "
+    };
     let block = Block::default()
         .title(Line::from(Span::styled(
-            " Projects  [Type to filter • ↑↓ move • Enter select • Esc close] ",
+            title,
             Style::default()
                 .fg(Color::Magenta)
                 .add_modifier(Modifier::BOLD),
@@ -79,54 +85,118 @@ pub fn render_project_picker(frame: &mut Frame, full: Rect, app: &mut App) {
         filter_area,
     );
 
-    let active_proj = app.active_project_name().unwrap_or_default();
-    let groups = app.filtered_projects();
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut row_hits: Vec<(usize, String)> = Vec::new();
     let mut selected_line_idx = 0usize;
 
-    for (idx, group) in groups.iter().enumerate() {
-        let is_selected = idx == selected;
-        let is_active = group.name == active_proj;
-        if is_selected {
-            selected_line_idx = lines.len();
+    if use_v2 {
+        let active_sess_id = app
+            .v2
+            .session
+            .as_ref()
+            .map(|s| s.id.as_str())
+            .unwrap_or_default();
+        let v2_items = app.filtered_v2_sessions();
+        for (idx, (proj_name, sess)) in v2_items.iter().enumerate() {
+            let is_selected = idx == selected;
+            let is_active = sess.id == active_sess_id;
+            if is_selected {
+                selected_line_idx = lines.len();
+            }
+            let cursor = if is_selected { "▸" } else { " " };
+            let active_dot = if is_active { "●" } else { " " };
+            let sess_label = sess.name.as_deref().unwrap_or(sess.id.as_str());
+            let (status_badge, status_color) = match sess.status {
+                crate::domain::SessionStatus::Live => ("LIVE", Color::Green),
+                crate::domain::SessionStatus::ReadOnly => ("READ-ONLY", Color::DarkGray),
+            };
+            let rel = app::format_relative_time(&sess.updated_at);
+            let ts_tag = if rel.is_empty() {
+                String::new()
+            } else {
+                format!("  · {rel}")
+            };
+            let style = if is_selected {
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD)
+            } else if is_active {
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::White)
+            };
+            row_hits.push((lines.len(), format!("{}\x1f{}", sess.project_id, sess.id)));
+            lines.push(Line::from(vec![
+                Span::styled(format!(" {cursor} {active_dot} "), style),
+                Span::styled(
+                    proj_name.to_string(),
+                    Style::default()
+                        .fg(Color::Magenta)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(" / ", Style::default().fg(Color::DarkGray)),
+                Span::styled(sess_label.to_string(), style),
+                Span::styled(
+                    format!("  [{status_badge}]"),
+                    Style::default().fg(status_color),
+                ),
+                Span::styled(ts_tag, Style::default().fg(Color::DarkGray)),
+            ]));
         }
-        let cursor = if is_selected { "▸" } else { " " };
-        let active_dot = if is_active { "●" } else { " " };
-        let wt_count = group.workspaces.len();
-        let wt_word = if wt_count == 1 {
-            "worktree"
-        } else {
-            "worktrees"
-        };
-        let meta = if group.open_count > 0 {
-            format!("  ({wt_count} {wt_word} • {} open)", group.open_count)
-        } else {
-            format!("  ({wt_count} {wt_word})")
-        };
-        let rel = app::format_relative_time(&group.updated_at);
-        let ts_tag = if rel.is_empty() {
-            String::new()
-        } else {
-            format!("  · {rel}")
-        };
-        let style = if is_selected {
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD)
-        } else if is_active {
-            Style::default()
-                .fg(Color::Green)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(Color::White)
-        };
-        row_hits.push((lines.len(), group.name.clone()));
-        lines.push(Line::from(vec![
-            Span::styled(format!(" {cursor} {active_dot} {}", group.name), style),
-            Span::styled(meta, Style::default().fg(Color::DarkGray)),
-            Span::styled(ts_tag, Style::default().fg(Color::DarkGray)),
-        ]));
+        if lines.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "  No matching sessions.",
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
+    } else {
+        let active_proj = app.active_project_name().unwrap_or_default();
+        let groups = app.filtered_projects();
+        for (idx, group) in groups.iter().enumerate() {
+            let is_selected = idx == selected;
+            let is_active = group.name == active_proj;
+            if is_selected {
+                selected_line_idx = lines.len();
+            }
+            let cursor = if is_selected { "▸" } else { " " };
+            let active_dot = if is_active { "●" } else { " " };
+            let wt_count = group.workspaces.len();
+            let wt_word = if wt_count == 1 {
+                "worktree"
+            } else {
+                "worktrees"
+            };
+            let meta = if group.open_count > 0 {
+                format!("  ({wt_count} {wt_word} • {} open)", group.open_count)
+            } else {
+                format!("  ({wt_count} {wt_word})")
+            };
+            let rel = app::format_relative_time(&group.updated_at);
+            let ts_tag = if rel.is_empty() {
+                String::new()
+            } else {
+                format!("  · {rel}")
+            };
+            let style = if is_selected {
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD)
+            } else if is_active {
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::White)
+            };
+            row_hits.push((lines.len(), group.name.clone()));
+            lines.push(Line::from(vec![
+                Span::styled(format!(" {cursor} {active_dot} {}", group.name), style),
+                Span::styled(meta, Style::default().fg(Color::DarkGray)),
+                Span::styled(ts_tag, Style::default().fg(Color::DarkGray)),
+            ]));
+        }
     }
 
     if lines.is_empty() {

@@ -41,6 +41,8 @@ use crate::tui::components::pages::{
 use crate::tui::components::ui::dim_backdrop;
 
 struct V2SnapshotPayload {
+    projects: Vec<Project>,
+    sessions: Vec<Session>,
     project: Option<Project>,
     session: Option<Session>,
     task: Option<Task>,
@@ -522,6 +524,7 @@ pub async fn execute_action(
                 .await
                 .map_err(std::io::Error::other)?;
         }
+        TuiAction::SwitchV2Session { .. } => {}
         TuiAction::CopyText(text) => {
             copy_to_clipboard(&text);
         }
@@ -640,41 +643,94 @@ async fn fetch_v2_task_snapshot(
     Ok((task, todos, last_seq))
 }
 
-async fn bootstrap_v2_snapshot(client: &DaemonClient) -> Option<AppEvent> {
+async fn fetch_v2_session_snapshot(
+    client: &DaemonClient,
+    preferred_project_id: Option<&str>,
+    preferred_session_id: Option<&str>,
+) -> Option<AppEvent> {
     let list = v2_rpc_call(client, "project.list", serde_json::json!({}))
         .await
         .ok()?;
     let last_seq = list.get("last_seq").and_then(|v| v.as_u64()).unwrap_or(0);
     let projects: Vec<Project> = serde_json::from_value(list.get("projects")?.clone()).ok()?;
-    let project = projects.into_iter().next()?;
+    if projects.is_empty() {
+        return None;
+    }
 
-    let sessions_val = v2_rpc_call(
-        client,
-        "session.list",
-        serde_json::json!({ "project_id": project.id }),
-    )
-    .await
-    .ok()?;
-    let sessions: Vec<Session> = serde_json::from_value(sessions_val).ok()?;
-    let session = sessions.into_iter().next();
-
-    let (task, todos, seq) =
-        if let Some(tid) = session.as_ref().and_then(|s| s.active_task_id.as_deref()) {
-            match fetch_v2_task_snapshot(client, tid).await {
-                Ok((t, td, s)) => (Some(t), td, last_seq.max(s)),
-                Err(_) => (None, Vec::new(), last_seq),
+    let mut all_sessions: Vec<Session> = Vec::new();
+    for proj in &projects {
+        if let Ok(sessions_val) = v2_rpc_call(
+            client,
+            "session.list",
+            serde_json::json!({ "project_id": proj.id }),
+        )
+        .await
+        {
+            if let Ok(mut list) = serde_json::from_value::<Vec<Session>>(sessions_val) {
+                all_sessions.append(&mut list);
             }
-        } else {
-            (None, Vec::new(), last_seq)
-        };
+        }
+    }
+    // Sort LIVE (Connected) sessions first, then newest updated_at first.
+    all_sessions.sort_by(|a, b| {
+        let a_live = a.status == crate::domain::SessionStatus::Live;
+        let b_live = b.status == crate::domain::SessionStatus::Live;
+        b_live
+            .cmp(&a_live)
+            .then_with(|| b.updated_at.cmp(&a.updated_at))
+    });
+
+    let session = preferred_session_id
+        .and_then(|sid| all_sessions.iter().find(|s| s.id == sid).cloned())
+        .or_else(|| all_sessions.first().cloned());
+
+    let project = session
+        .as_ref()
+        .and_then(|s| projects.iter().find(|p| p.id == s.project_id).cloned())
+        .or_else(|| {
+            preferred_project_id.and_then(|pid| projects.iter().find(|p| p.id == pid).cloned())
+        })
+        .or_else(|| projects.first().cloned());
+
+    let mut target_task_id = session.as_ref().and_then(|s| s.active_task_id.clone());
+    if target_task_id.is_none() {
+        if let Some(ref proj) = project {
+            if let Ok(tasks_val) = v2_rpc_call(
+                client,
+                "task.list",
+                serde_json::json!({ "project_id": proj.id }),
+            )
+            .await
+            {
+                if let Ok(tasks) = serde_json::from_value::<Vec<Task>>(tasks_val) {
+                    target_task_id = tasks.first().map(|t| t.id.clone());
+                }
+            }
+        }
+    }
+
+    let (task, todos, seq) = if let Some(tid) = target_task_id.as_deref() {
+        match fetch_v2_task_snapshot(client, tid).await {
+            Ok((t, td, s)) => (Some(t), td, last_seq.max(s)),
+            Err(_) => (None, Vec::new(), last_seq),
+        }
+    } else {
+        (None, Vec::new(), last_seq)
+    };
 
     Some(AppEvent::V2Snapshot(Box::new(V2SnapshotPayload {
-        project: Some(project),
+        projects,
+        sessions: all_sessions,
+        project,
         session,
         task,
         todos,
         last_seq: seq,
     })))
+}
+
+async fn bootstrap_v2_snapshot(client: &DaemonClient) -> Option<AppEvent> {
+    fetch_v2_session_snapshot(client, None, None).await
 }
 
 fn spawn_v2_sse_listener(client: DaemonClient, tx: mpsc::Sender<AppEvent>) {
@@ -912,6 +968,24 @@ pub async fn run_tui(
                         TuiAction::Quit => break Ok(()),
                         TuiAction::CopyText(text) => copy_to_clipboard(&text),
                         TuiAction::OpenUrl(url) => open_url(&url),
+                        TuiAction::SwitchV2Session {
+                            project_id,
+                            session_id,
+                        } => {
+                            let act_client = client.clone();
+                            let act_tx = tx.clone();
+                            tokio::spawn(async move {
+                                if let Some(snap) = fetch_v2_session_snapshot(
+                                    &act_client,
+                                    Some(&project_id),
+                                    Some(&session_id),
+                                )
+                                .await
+                                {
+                                    let _ = act_tx.send(snap).await;
+                                }
+                            });
+                        }
                         remote_act => {
                             let act_client = client.clone();
                             let act_tx = tx.clone();
@@ -940,7 +1014,8 @@ pub async fn run_tui(
                         code,
                     } => app.focus_workspace(boards, &workspace_key, code.as_deref()),
                     AppEvent::V2Snapshot(p) => {
-                        app.apply_v2_snapshot(p.project, p.session, p.task, p.todos, p.last_seq)
+                        app.set_v2_catalog(p.projects, p.sessions);
+                        app.apply_v2_snapshot(p.project, p.session, p.task, p.todos, p.last_seq);
                     }
                     AppEvent::V2TaskSnapshot(p) => {
                         app.apply_v2_task_snapshot(p.task, p.todos, p.last_seq)
